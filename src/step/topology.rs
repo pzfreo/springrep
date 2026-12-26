@@ -192,7 +192,7 @@ fn without_split(mut raw: Raw, splits: &HashMap<usize, [usize; 2]>) -> Raw {
 /// Whether the stretch of `c` between the points nearest `a` and `b` is no longer than
 /// [`tol::LINEAR`], where `c` does not close: on a closed curve two coincident ends bound either
 /// none of it or all of it, and the edge is read as all of it.
-fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
+pub(super) fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
     let (d0, d1) = c.domain();
     let closes = d0.is_finite() && d1.is_finite() && c.eval(d0).dist(c.eval(d1)) <= tol::LINEAR;
     if c.period().is_some() || closes {
@@ -205,7 +205,7 @@ fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
 
 /// `raw` without the edges `null` marks, and their uses. An edge is kept where it is all of a
 /// loop, which would be left with nothing to bound.
-fn without_null(mut raw: Raw, null: &[bool]) -> Raw {
+pub(super) fn without_null(mut raw: Raw, null: &[bool]) -> Raw {
     let mut null = null.to_vec();
     for f in &raw.faces {
         for (_, uses) in &f.bounds {
@@ -2634,7 +2634,7 @@ fn start_at(raw: &Raw, uses: &mut [Use], v: usize) {
 /// Splits edge `e` of `raw` at its parameter `t`, after the read, into itself up to a new vertex
 /// there and a new edge on from it, and gives every face's bounds both in its place. Returns the
 /// vertex and the new edge.
-fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
+pub(super) fn split_read_edge(raw: &mut Raw, e: usize, t: f64) -> (usize, usize) {
     let edge = raw.edges[e].clone();
     raw.points.push(edge.curve.eval(t));
     raw.vertex_ids.push(edge.id);
@@ -3153,10 +3153,11 @@ fn built(
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
     let names = || file.faces.iter().map(|f| (f.id, f.name.clone())).collect();
-    let sources = || {
-        let edges = file.edges.iter().map(|e| e.sources.clone()).collect();
-        (edges, file.vertex_sources.clone())
+    let sources_of = |r: &Raw| {
+        let edges = r.edges.iter().map(|e| e.sources.clone()).collect();
+        (edges, r.vertex_sources.clone())
     };
+    let sources = || sources_of(&file);
     #[cfg(test)]
     LOOSE_PROBE.with_borrow_mut(|probe| {
         if let Some(found) = probe {
@@ -3215,12 +3216,12 @@ fn built(
             .map_err(|t| format!("kept as the file has it, {t}"))
             .and_then(|t| {
                 assemble(ctx, &raw, &t.ranges, Some(&t))
-                    .map(|b| (b, t.moved))
+                    .map(|b| (b, sources_of(&raw), t.moved))
                     .map_err(|e| format!("kept as the file has it, with local tolerances: {e}"))
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, moved)) if !only_loose() => return Ok((b, names(), sources(), moved, turned)),
+        Ok((b, srcs, moved)) if !only_loose() => return Ok((b, names(), srcs, moved, turned)),
         Ok(_) => String::from("kept as the file has it, which the test sets aside"),
         Err(t) => t,
     };
@@ -3238,8 +3239,8 @@ fn built(
             // A move past what the file states is reported, as an exact heal's is: only
             // [`heal::MAX_HEAL`] refuses one.
             let l = match tolerant(&loose) {
-                Ok((b, moved)) => {
-                    return Ok((b, names(), sources(), farther(healed, moved), turned));
+                Ok((b, srcs, moved)) => {
+                    return Ok((b, names(), srcs, farther(healed, moved), turned));
                 }
                 Err(l) => l,
             };
@@ -3270,10 +3271,47 @@ fn assemble(
     // What the check finds but for each solid's sense is found the same whichever way its shells
     // face, and refuses a solid before the volume integral below, which on a broken one may take
     // long and mean nothing.
-    let issues = check::check_oriented(&b);
+    let mut raw_owned: Option<Raw> = None;
+    let mut issues = check::check_oriented(&b);
+    // On tolerant imports where every edge orientation agrees across the shell and the only
+    // issue is a single-loop face whose STEP `same_sense` flag disagrees with its outer loop
+    // orientation, flip that face's `reversed` flag and re-verify the full solid.
+    if !issues.is_empty() && tolerated.is_some() {
+        let flipped: Option<Vec<usize>> = issues
+            .iter()
+            .map(|i| {
+                let s = i.to_string();
+                let rest = s
+                    .strip_prefix("face ")?
+                    .strip_suffix(" loop 0 runs the wrong way")?;
+                let fi: usize = rest.parse().ok()?;
+                (fi < raw.faces.len() && raw.faces[fi].bounds.len() == 1).then_some(fi)
+            })
+            .collect();
+        if let Some(fis) = flipped
+            && !fis.is_empty()
+        {
+            let mut fixed = raw.clone();
+            for fi in fis {
+                fixed.faces[fi].reversed = !fixed.faces[fi].reversed;
+            }
+            if let Ok(mut b2) = build(&fixed, ranges, tolerated) {
+                if let Some(stated) = fixed.stated {
+                    hold_images(&mut b2, stated);
+                }
+                let issues2 = check::check_oriented(&b2);
+                if issues2.is_empty() {
+                    b = b2;
+                    issues = issues2;
+                    raw_owned = Some(fixed);
+                }
+            }
+        }
+    }
     if !issues.is_empty() {
         return Err(refused(issues));
     }
+    let raw = raw_owned.as_ref().unwrap_or(raw);
     // Some systems write a void's faces facing into it and turn its shell as well, which reads
     // inside out: a shell is the way the volume it encloses says, outer positive, void negative.
     let turned = check::turned_shells(ctx, &b)?;

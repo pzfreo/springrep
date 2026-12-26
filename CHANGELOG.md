@@ -5,7 +5,12 @@
 A tolerant STEP read now fits a midway curve, or drops an individual loose
 pcurve, when an edge's curve or pcurve stays within the file's stated
 uncertainty yet misses too far for a short neighbour edge ending at one of
-its vertices (#1088).
+its vertices (#1088). It also splits a long tolerant edge near a tight
+short-edge vertex when an interior gap further along the edge would otherwise
+inflate that vertex past `MAX_SHARE`, collapses a sub-tolerance micro-edge
+whose endpoints cannot be told apart at its face gap, refits edges whose curve
+ends stop short of their vertex, and repairs inverted `same_sense` flags on
+single-loop tolerant faces.
 
 Walls extruded from pieces of one spline and merged by `unify` or a boolean
 are swept from a curve as long as the merged face, so the body can be cut,
