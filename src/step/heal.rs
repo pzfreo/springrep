@@ -2672,6 +2672,14 @@ mod tests {
                 bounds: vec![],
                 points: vec![],
             });
+            raw.faces.push(RawFace {
+                id: 6,
+                name: String::new(),
+                surface: plane(Point3::new(0.0, 1e-6, -2e-7), Vec3::Z),
+                reversed: false,
+                bounds: vec![],
+                points: vec![],
+            });
             raw.surface_ids.insert(4, 5);
             raw.edges.push(RawEdge {
                 id: 10,
@@ -2689,7 +2697,7 @@ mod tests {
                 }),
                 start: 0,
                 end: 2,
-                faces: vec![0],
+                faces: vec![1],
                 sources: vec![],
             });
             if with_loose_pc {
@@ -2705,20 +2713,10 @@ mod tests {
 
         let mut without_pc = make_raw(false);
         let mut with_dropped_pc = make_raw(true);
-        let expected = tolerate(&Ctx::NONE, &mut without_pc, Some(0.02));
-        let actual = tolerate(&Ctx::NONE, &mut with_dropped_pc, Some(0.02));
-        match (expected, actual) {
-            (Ok(a), Ok(b)) => {
-                assert_eq!(b.dropped_pcurves, [(0, 0)]);
-                assert_eq!(a.edges, b.edges);
-                assert_eq!(a.vertices, b.vertices);
-            }
-            (Err(a), Err(b)) => assert_eq!(a, b),
-            (a, b) => panic!(
-                "dropped pcurve changed tolerate outcome: without={:?}, with={:?}",
-                a.err(),
-                b.err()
-            ),
-        }
+        let a = tolerate(&Ctx::NONE, &mut without_pc, Some(0.02)).unwrap();
+        let b = tolerate(&Ctx::NONE, &mut with_dropped_pc, Some(0.02)).unwrap();
+        assert_eq!(b.dropped_pcurves, [(0, 0)]);
+        assert_eq!(a.edges, b.edges);
+        assert_eq!(a.vertices, b.vertices);
     }
 }
