@@ -1548,8 +1548,11 @@ pub(super) struct Tolerated {
     pub ranges: Vec<(f64, f64)>,
     pub vertices: Vec<f64>,
     pub edges: Vec<f64>,
-    /// Raw edge indices, since two halves can share a file id.
+    /// Raw edge indices whose 3-D curve was replaced, since two halves can share a file id.
     pub replaced: Vec<usize>,
+    /// Specific file pcurves dropped as `(raw_edge_index, pcurve_index)` where keeping them
+    /// would require a tolerance wider than a short neighbour edge can hold.
+    pub dropped_pcurves: Vec<(usize, usize)>,
     pub moved: Option<Healed>,
 }
 
@@ -1633,8 +1636,9 @@ fn file_uv(pc: &PCurve, t: f64) -> Option<Vec2> {
 }
 
 /// An upper bound on the distance to this face from a point of the file
-/// curve. An extrapolated image is not a point of the bounded patch.
-fn file_distance(raw: &Raw, e: usize, f: usize, t: f64) -> Option<f64> {
+/// curve, ignoring any pcurve index listed in `dropped`. An extrapolated image
+/// is not a point of the bounded patch.
+fn file_distance(raw: &Raw, e: usize, f: usize, t: f64, dropped: &[usize]) -> Option<f64> {
     let face = &raw.faces[f];
     let Surface::Nurbs(n) = &face.surface else {
         return None;
@@ -1646,8 +1650,9 @@ fn file_distance(raw: &Raw, e: usize, f: usize, t: f64) -> Option<f64> {
     let p = edge.curve.eval(t);
     given
         .iter()
-        .filter(|(key, _)| key == id)
-        .filter_map(|(_, pc)| file_uv(pc, t))
+        .enumerate()
+        .filter(|(idx, (key, _))| key == id && !dropped.contains(idx))
+        .filter_map(|(_, (_, pc))| file_uv(pc, t))
         .map(|uv| {
             let u = if n.u_period().is_some() {
                 uv.x
@@ -1666,30 +1671,42 @@ fn file_distance(raw: &Raw, e: usize, f: usize, t: f64) -> Option<f64> {
 
 /// How far the pcurves the file gives edge `e` on the spline surfaces of `faces` leave its curve
 /// over `r`, the surface at each pcurve's point against the curve's at the same parameter, as
-/// the file pairs them: the largest of those within `stated`. A pcurve the file gives further off
-/// is no account of the edge's place, and the edge is placed without it.
+/// the file pairs them: returns the largest gap among pcurves kept (within `stated` and not
+/// `too_wide`), together with the indices of pcurves within `stated` that are `too_wide` and
+/// therefore dropped so the builder projects the 3-D curve onto those faces instead. A pcurve the
+/// file gives further off than `stated` is no account of the edge's place, and the edge is placed
+/// without it.
 ///
 /// Near a fold of a spline, where its map nearly drops rank, the surface passes within a fraction
 /// of a tolerance of a point at parameters far apart along the map's kernel, and the nearest one
 /// is no function of the point: a projection there lands on either. The file's pcurve says which,
 /// to the file's own accuracy, and the edge's tolerance taken from it lets the read keep it.
-fn pcurve_gap(raw: &Raw, e: usize, faces: &[usize], r: (f64, f64), stated: f64) -> f64 {
+fn pcurve_gaps(
+    raw: &Raw,
+    e: usize,
+    faces: &[usize],
+    r: (f64, f64),
+    stated: f64,
+    too_wide: impl Fn(f64) -> bool,
+) -> (f64, Vec<usize>) {
     let edge = &raw.edges[e];
     let Some(given) = raw.pcurves.get(&edge.id) else {
-        return 0.0;
+        return (0.0, Vec::new());
     };
     let mut ts = sample_params(&edge.curve, r, 8);
     ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
     let mut worst: f64 = 0.0;
-    for &f in faces {
-        let face = &raw.faces[f];
-        if !matches!(face.surface, Surface::Nurbs(_)) {
-            continue;
-        }
-        let Some(&on) = raw.surface_ids.get(&face.id) else {
-            continue;
-        };
-        for (_, pc) in given.iter().filter(|(id, _)| *id == on) {
+    let mut dropped = Vec::new();
+    for (idx, (id, pc)) in given.iter().enumerate() {
+        let mut pc_worst: Option<f64> = None;
+        for &f in faces {
+            let face = &raw.faces[f];
+            if !matches!(face.surface, Surface::Nurbs(_)) {
+                continue;
+            }
+            if raw.surface_ids.get(&face.id) != Some(id) {
+                continue;
+            }
             let gap = ts
                 .iter()
                 .map(|&t| {
@@ -1699,11 +1716,18 @@ fn pcurve_gap(raw: &Raw, e: usize, faces: &[usize], r: (f64, f64), stated: f64) 
                 })
                 .fold(0.0, f64::max);
             if gap <= stated {
+                pc_worst = Some(pc_worst.map_or(gap, |w| w.max(gap)));
+            }
+        }
+        if let Some(gap) = pc_worst {
+            if too_wide(gap) {
+                dropped.push(idx);
+            } else {
                 worst = worst.max(gap);
             }
         }
     }
-    worst
+    (worst, dropped)
 }
 
 /// A curve for edge `e` over its file range `r` halfway between its two faces, through its
@@ -1907,8 +1931,10 @@ pub(super) fn edge_length(c: &Curve, r: (f64, f64)) -> f64 {
 /// [`tol::LINEAR`]: each edge and vertex that misses its faces by more gets a local tolerance that
 /// holds the gap it measures, as the exporting system's own does. What the file states as its
 /// uncertainty does not bound that: exporters write gaps wider than they state. An edge that
-/// misses by more than `stated` takes a curve [`midway`] between its faces where that one misses
-/// by less. A tolerance past [`MAX_SHARE`] of an edge it holds is an error.
+/// misses by more than `stated`, or too far for a short edge meeting it to hold, takes a curve
+/// [`midway`] between its faces where that one misses by less; a file pcurve looser than a short
+/// edge at its ends can hold is dropped so the builder projects the 3-D curve instead. A tolerance
+/// past [`MAX_SHARE`] of an edge it holds is an error.
 ///
 /// Polls `ctx` at each edge and vertex, and gives up at a cancel, which its caller's next poll
 /// reports.
@@ -1920,9 +1946,31 @@ pub(super) fn tolerate(
     let file = raw.clone();
     let mut ranges = Vec::with_capacity(raw.edges.len());
     let mut replaced = Vec::new();
+    let mut dropped_pcurves = Vec::new();
     let mut edges = Vec::with_capacity(raw.edges.len());
     let mut vertices = vec![tol::LINEAR; raw.points.len()];
-    // The shortest edge ending at each vertex.
+    // Each edge's file range and length, and the shortest file edge ending at each vertex, so an
+    // edge whose curve or pcurve stays within `stated` but misses too far for a short edge beside
+    // it can still take a midway curve or drop its loose pcurves.
+    let mut file_ranges = Vec::with_capacity(raw.edges.len());
+    let mut file_shortest = vec![f64::INFINITY; raw.points.len()];
+    for e in 0..raw.edges.len() {
+        if ctx.poll().is_err() {
+            return Err(CANCELED.into());
+        }
+        let Some(r) = file_range(raw, e) else {
+            return Err(format!(
+                "edge #{} has no stretch between its vertices",
+                raw.edges[e].id
+            ));
+        };
+        let length = edge_length(&raw.edges[e].curve, r);
+        let edge = &raw.edges[e];
+        file_shortest[edge.start] = file_shortest[edge.start].min(length);
+        file_shortest[edge.end] = file_shortest[edge.end].min(length);
+        file_ranges.push((r, length));
+    }
+    // The shortest final edge ending at each vertex.
     let mut shortest = vec![f64::INFINITY; raw.points.len()];
     let widened = |gap: f64| {
         if gap <= tol::LINEAR {
@@ -1935,24 +1983,32 @@ pub(super) fn tolerate(
         if ctx.poll().is_err() {
             return Err(CANCELED.into());
         }
-        let Some(mut r) = file_range(raw, e) else {
-            return Err(format!(
-                "edge #{} has no stretch between its vertices",
-                raw.edges[e].id
-            ));
-        };
+        let (mut r, mut length) = file_ranges[e];
         let mut faces = raw.edges[e].faces.clone();
         faces.sort_unstable();
         faces.dedup();
+        let limit = length
+            .min(file_shortest[raw.edges[e].start])
+            .min(file_shortest[raw.edges[e].end]);
+        let too_wide = |g: f64| {
+            let t = widened(g);
+            t > tol::LINEAR && t > MAX_SHARE * limit
+        };
+        // Evaluate file pcurves first so any pcurve dropped as too wide for a short neighbour is
+        // excluded from `file_distance` when measuring the 3-D curve's gap onto its faces.
+        let (kept_pg, dropped) = match stated {
+            Some(s) => pcurve_gaps(raw, e, &faces, r, s, too_wide),
+            None => (0.0, Vec::new()),
+        };
         let mut gap = faces
             .iter()
             .map(|&f| {
                 curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
-                    file_distance(raw, e, f, t).unwrap_or(f64::INFINITY)
+                    file_distance(raw, e, f, t, &dropped).unwrap_or(f64::INFINITY)
                 })
             })
             .fold(0.0, f64::max);
-        if gap > stated.unwrap_or(tol::LINEAR)
+        if (gap > stated.unwrap_or(tol::LINEAR) || too_wide(gap))
             && let Some((c, rm)) = midway(ctx, raw, e, r, gap)
         {
             let gm = faces
@@ -1961,6 +2017,7 @@ pub(super) fn tolerate(
                 .fold(0.0, f64::max);
             if gm < gap {
                 (r, gap) = (rm, gm);
+                length = edge_length(&c, rm);
                 // The new curve has its own parameter. A widened tolerance
                 // can hide the old pcurve falling short of the next use.
                 replaced.push(e);
@@ -1968,15 +2025,13 @@ pub(super) fn tolerate(
             }
         }
         // The file's pcurves are kept where they lie within its stated uncertainty of the
-        // curve they are paired with, and the edge's tolerance holds them: not the midway curve,
-        // whose parameter they do not share.
-        if let Some(stated) = stated
-            && replaced.last() != Some(&e)
-        {
-            gap = gap.max(pcurve_gap(raw, e, &faces, r, stated));
+        // curve they are paired with and fit every incident edge's share, and the edge's
+        // tolerance holds them: not the midway curve, whose parameter they do not share.
+        if replaced.last() != Some(&e) {
+            gap = gap.max(kept_pg);
+            dropped_pcurves.extend(dropped.into_iter().map(|idx| (e, idx)));
         }
         let edge = &raw.edges[e];
-        let length = edge_length(&edge.curve, r);
         let t = widened(gap);
         if t > tol::LINEAR && t > MAX_SHARE * length {
             return Err(format!(
@@ -2013,6 +2068,7 @@ pub(super) fn tolerate(
     Ok(Tolerated {
         ranges,
         replaced,
+        dropped_pcurves,
         vertices,
         edges,
         moved: movement(&file, raw, &BTreeSet::new()),
@@ -2296,5 +2352,373 @@ mod tests {
             radius: 1.0 + g,
         });
         assert!(symmetric_midway(&z, &apart, &c, &pts).is_none());
+    }
+
+    #[test]
+    fn a_curve_within_stated_but_too_wide_for_a_short_neighbour_takes_midway() {
+        use crate::step::topology::{RawEdge, RawFace};
+
+        // Two planes z = 0 and y = 0 meet along the x axis. Edge #10 bows 6e-3 mm in z — well
+        // within the stated uncertainty of 2e-2 mm, yet wider than a quarter of the 2e-2 mm edge
+        // #11 ending at vertex #1.
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let bowed = Curve::BSpline(
+            BSpline::new(
+                2,
+                knots,
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(5.0, 0.0, 0.012),
+                    Point3::new(10.0, 0.0, 0.0),
+                ],
+            )
+            .unwrap(),
+        );
+        let short = Curve::Line(Line {
+            origin: Point3::ZERO,
+            dir: Vec3::Y,
+        });
+        let mut raw = Raw {
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 0.02, 0.0),
+            ],
+            vertex_ids: vec![1, 2, 3],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 4,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Z),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 5,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Y),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 10,
+            curve: bowed,
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 11,
+            curve: short,
+            start: 0,
+            end: 2,
+            faces: vec![0],
+            sources: vec![],
+        });
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.02)).unwrap();
+        assert_eq!(t.replaced, [0]);
+        assert_eq!(t.edges, [tol::LINEAR, tol::LINEAR]);
+        assert_eq!(t.vertices[0], tol::LINEAR);
+    }
+
+    #[test]
+    fn a_pcurve_within_stated_but_too_wide_for_a_short_neighbour_is_dropped() {
+        use crate::geom::NurbsSurface;
+        use crate::step::topology::{RawEdge, RawFace};
+
+        // Planar NURBS patch [0, 10] x [0, 10] at z = 0. Edge #10 lies exactly along y = 0, while
+        // its file pcurve sits 6e-3 mm off in y — within stated = 2e-2 mm.
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let net = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+        ];
+        let patch = NurbsSurface::new((1, 1), (knots.clone(), knots), (2, 2), net, None).unwrap();
+        let make_raw = |neighbour_len: f64| {
+            let mut raw = Raw {
+                points: vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(10.0, 0.0, 0.0),
+                    Point3::new(0.0, neighbour_len, 0.0),
+                ],
+                vertex_ids: vec![1, 2, 3],
+                ..Raw::default()
+            };
+            raw.faces.push(RawFace {
+                id: 4,
+                name: String::new(),
+                surface: Surface::Nurbs(Box::new(patch.clone())),
+                reversed: false,
+                bounds: vec![],
+                points: vec![],
+            });
+            raw.surface_ids.insert(4, 5);
+            raw.edges.push(RawEdge {
+                id: 10,
+                curve: Curve::Line(Line {
+                    origin: Point3::ZERO,
+                    dir: Vec3::X,
+                }),
+                start: 0,
+                end: 1,
+                faces: vec![0],
+                sources: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 11,
+                curve: Curve::Line(Line {
+                    origin: Point3::ZERO,
+                    dir: Vec3::Y,
+                }),
+                start: 0,
+                end: 2,
+                faces: vec![0],
+                sources: vec![],
+            });
+            let loose_pc = PCurve::Affine {
+                origin: Vec2::new(0.0, 6e-4),
+                dir: Vec2::new(0.1, 0.0),
+            };
+            raw.pcurves.insert(10, vec![(5, loose_pc)]);
+            raw
+        };
+
+        // Beside a 2e-2 mm neighbour, the 6e-3 mm pcurve gap (9e-3 mm widened) exceeds a quarter of
+        // the neighbour, so only that loose file pcurve is dropped and the exact 3-D curve keeps
+        // LINEAR.
+        let mut short = make_raw(0.02);
+        let t = tolerate(&Ctx::NONE, &mut short, Some(0.02)).unwrap();
+        assert!(t.replaced.is_empty());
+        assert_eq!(t.dropped_pcurves, [(0, 0)]);
+        assert_eq!(t.edges, [tol::LINEAR, tol::LINEAR]);
+        assert_eq!(t.vertices[0], tol::LINEAR);
+
+        // Beside a 1 mm neighbour, the pcurve gap fits within a quarter of every incident edge, so
+        // the file pcurve is kept and held by its widened tolerance.
+        let mut long = make_raw(1.0);
+        let t = tolerate(&Ctx::NONE, &mut long, Some(0.02)).unwrap();
+        assert!(t.replaced.is_empty());
+        assert!(t.dropped_pcurves.is_empty());
+        assert!(
+            (t.edges[0] - GAP_MARGIN * 6e-3).abs() < 1e-6,
+            "{:?}",
+            t.edges
+        );
+    }
+
+    #[test]
+    fn dropping_a_loose_pcurve_keeps_a_tight_pcurve_on_the_other_face() {
+        use crate::geom::NurbsSurface;
+        use crate::step::topology::{RawEdge, RawFace};
+
+        // Face #4 is a folded NURBS patch whose ruling at v = -0.1 is the line (t, 1e-6, -2e-7)
+        // at u = 0.1 + t/10000 (as in `the_file_image_places_a_ruling_beside_a_fold`), with an
+        // exact pcurve. Face #6 is a planar NURBS patch holding the same line, with a loose
+        // pcurve 6e-3 mm off — within stated = 2e-2 mm, yet too wide for the 2e-2 mm neighbour #11.
+        let third = 1.0 / 3.0;
+        let row = |u: f64| {
+            [
+                (-1., 1., -1.),
+                (-third, -third, 1.),
+                (third, -third, -1.),
+                (1., 1., 1.),
+            ]
+            .map(|(v, q, c)| Vec3::new(10000. * (u + v), 1e-4 * q, 2e-4 * c))
+        };
+        let folded = NurbsSurface::new(
+            (1, 3),
+            (vec![-1., -1., 1., 1.], [[-1.; 4], [1.; 4]].concat()),
+            (2, 4),
+            [row(-1.), row(1.)].concat(),
+            None,
+        )
+        .unwrap();
+        let knots = vec![0., 0., 1., 1.];
+        let planar = NurbsSurface::new(
+            (1, 1),
+            (knots.clone(), knots),
+            (2, 2),
+            vec![
+                Point3::new(-1.0, -1.0, -2e-7),
+                Point3::new(-1.0, 1.0, -2e-7),
+                Point3::new(1.0, -1.0, -2e-7),
+                Point3::new(1.0, 1.0, -2e-7),
+            ],
+            None,
+        )
+        .unwrap();
+        let curve = Curve::Line(Line {
+            origin: Point3::new(0., 1e-6, -2e-7),
+            dir: Vec3::X,
+        });
+        let mut raw = Raw {
+            points: vec![
+                curve.eval(0.0),
+                curve.eval(0.2),
+                Point3::new(0.0, 1e-6 + 0.02, -2e-7),
+            ],
+            vertex_ids: vec![1, 2, 3],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 4,
+            name: String::new(),
+            surface: Surface::Nurbs(Box::new(folded)),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 6,
+            name: String::new(),
+            surface: Surface::Nurbs(Box::new(planar)),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.surface_ids.insert(4, 5);
+        raw.surface_ids.insert(6, 7);
+        raw.edges.push(RawEdge {
+            id: 10,
+            curve,
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 11,
+            curve: Curve::Line(Line {
+                origin: Point3::new(0.0, 1e-6, -2e-7),
+                dir: Vec3::Y,
+            }),
+            start: 0,
+            end: 2,
+            faces: vec![1],
+            sources: vec![],
+        });
+        let tight_pc = PCurve::Affine {
+            origin: Vec2::new(0.1, -0.1),
+            dir: Vec2::new(1e-4, 0.0),
+        };
+        // On the [-1, 1] x [-1, 1] planar patch, v = 0.5 + (y/2); shifting v by +3e-3 shifts y by
+        // +6e-3 mm.
+        let loose_pc = PCurve::Affine {
+            origin: Vec2::new(0.5, 0.5 + 0.5 * 1e-6 + 3e-3),
+            dir: Vec2::new(0.5, 0.0),
+        };
+        raw.pcurves.insert(10, vec![(5, tight_pc), (7, loose_pc)]);
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.02)).unwrap();
+        assert!(t.replaced.is_empty());
+        assert_eq!(t.dropped_pcurves, [(0, 1)]);
+        assert_eq!(t.edges, [tol::LINEAR, tol::LINEAR]);
+        assert_eq!(t.vertices[0], tol::LINEAR);
+    }
+
+    #[test]
+    fn a_dropped_pcurve_does_not_supply_file_distance() {
+        use crate::geom::NurbsSurface;
+        use crate::step::topology::{RawEdge, RawFace};
+
+        // Same folded patch as above, with its pcurve tilted so it is loose (6e-3 mm off at
+        // t = 0.02) and therefore dropped beside a 2e-2 mm neighbour. Once dropped, `file_distance` must
+        // ignore it so `tolerate` measures the face purely by projection rather than borrowing the
+        // dropped pcurve's smaller distance at t = 0.
+        let third = 1.0 / 3.0;
+        let row = |u: f64| {
+            [
+                (-1., 1., -1.),
+                (-third, -third, 1.),
+                (third, -third, -1.),
+                (1., 1., 1.),
+            ]
+            .map(|(v, q, c)| Vec3::new(10000. * (u + v), 1e-4 * q, 2e-4 * c))
+        };
+        let folded = NurbsSurface::new(
+            (1, 3),
+            (vec![-1., -1., 1., 1.], [[-1.; 4], [1.; 4]].concat()),
+            (2, 4),
+            [row(-1.), row(1.)].concat(),
+            None,
+        )
+        .unwrap();
+        let curve = Curve::Line(Line {
+            origin: Point3::new(0., 1e-6, -2e-7),
+            dir: Vec3::X,
+        });
+        let make_raw = |with_loose_pc: bool| {
+            let mut raw = Raw {
+                points: vec![
+                    curve.eval(0.0),
+                    curve.eval(0.02),
+                    Point3::new(0.0, 1e-6 + 0.02, -2e-7),
+                ],
+                vertex_ids: vec![1, 2, 3],
+                ..Raw::default()
+            };
+            raw.faces.push(RawFace {
+                id: 4,
+                name: String::new(),
+                surface: Surface::Nurbs(Box::new(folded.clone())),
+                reversed: false,
+                bounds: vec![],
+                points: vec![],
+            });
+            raw.surface_ids.insert(4, 5);
+            raw.edges.push(RawEdge {
+                id: 10,
+                curve: curve.clone(),
+                start: 0,
+                end: 1,
+                faces: vec![0],
+                sources: vec![],
+            });
+            raw.edges.push(RawEdge {
+                id: 11,
+                curve: Curve::Line(Line {
+                    origin: Point3::new(0.0, 1e-6, -2e-7),
+                    dir: Vec3::Y,
+                }),
+                start: 0,
+                end: 2,
+                faces: vec![0],
+                sources: vec![],
+            });
+            if with_loose_pc {
+                // Exact at t = 0, but shifts u by +6e-7 (6e-3 mm in x) by t = 0.02.
+                let tilted = PCurve::Affine {
+                    origin: Vec2::new(0.1, -0.1),
+                    dir: Vec2::new(1e-4 + 3e-5, 0.0),
+                };
+                raw.pcurves.insert(10, vec![(5, tilted)]);
+            }
+            raw
+        };
+
+        let mut without_pc = make_raw(false);
+        let mut with_dropped_pc = make_raw(true);
+        let expected = tolerate(&Ctx::NONE, &mut without_pc, Some(0.02));
+        let actual = tolerate(&Ctx::NONE, &mut with_dropped_pc, Some(0.02));
+        match (expected, actual) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(b.dropped_pcurves, [(0, 0)]);
+                assert_eq!(a.edges, b.edges);
+                assert_eq!(a.vertices, b.vertices);
+            }
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            (a, b) => panic!(
+                "dropped pcurve changed tolerate outcome: without={:?}, with={:?}",
+                a.err(),
+                b.err()
+            ),
+        }
     }
 }

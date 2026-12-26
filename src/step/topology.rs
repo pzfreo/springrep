@@ -1618,7 +1618,12 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(raw: &Raw, ranges: &[(f64, f64)], replaced: &[usize]) -> Builder {
+    fn new(
+        raw: &Raw,
+        ranges: &[(f64, f64)],
+        replaced: &[usize],
+        dropped_pcurves: &[(usize, usize)],
+    ) -> Builder {
         let mut b = Brep::new();
         let vertices: Vec<VertexId> = raw.points.iter().map(|&p| b.add_vertex(p)).collect();
         let edges = raw
@@ -1634,6 +1639,22 @@ impl Builder {
             .collect();
         for &e in replaced {
             pcurves[e].clear();
+        }
+        if !dropped_pcurves.is_empty() {
+            let mut by_edge: HashMap<usize, Vec<usize>> = HashMap::default();
+            for &(e, idx) in dropped_pcurves {
+                by_edge.entry(e).or_default().push(idx);
+            }
+            for (e, idxs) in by_edge {
+                if !pcurves[e].is_empty() {
+                    let mut i = 0;
+                    pcurves[e].retain(|_| {
+                        let keep = !idxs.contains(&i);
+                        i += 1;
+                        keep
+                    });
+                }
+            }
         }
         Builder {
             b,
@@ -2189,7 +2210,7 @@ fn shift_into(s: &Surface, tracks: &mut [Track], lo: Vec2, hi: Vec2) {
 /// moved by whole periods to start nearest `hint`; `None` where they do not start at `first`,
 /// where the use before ends, or where the surface over them, or between them, leaves the edge's
 /// curve `c` by more than `within`, the edge's tolerance: the kernel's, or one a tolerant read
-/// gave it to hold the file's pcurves (`heal::pcurve_gap`). Such a pcurve is the curve's own
+/// gave it to hold the file's pcurves (`heal::pcurve_gaps`). Such a pcurve is the curve's own
 /// place on the surface, which a projection cannot find where the surface's map nearly drops
 /// rank: there its nearest point runs off along the map's kernel.
 #[allow(clippy::too_many_arguments)]
@@ -2686,10 +2707,47 @@ fn replacing_one_half_of_a_split_edge_keeps_the_other_halfs_pcurves() {
         raw.pcurves.insert(7, images.clone());
         split_read_edge(&mut raw, 0, 1.);
         let t = heal::tolerate(&Ctx::NONE, &mut raw, Some(tol::LINEAR)).unwrap();
-        let builder = Builder::new(&raw, &t.ranges, &t.replaced);
+        let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves);
         assert!(builder.pcurves[lifted].is_empty());
         assert_eq!(builder.pcurves[1 - lifted], images);
     }
+}
+
+#[test]
+fn dropping_one_pcurve_keeps_other_pcurves_on_the_same_edge() {
+    let mut raw = Raw {
+        points: vec![Vec3::ZERO, Vec3::X],
+        vertex_ids: vec![1, 2],
+        ..Raw::default()
+    };
+    raw.edges.push(RawEdge {
+        id: 7,
+        curve: Curve::Line(Line {
+            origin: Vec3::ZERO,
+            dir: Vec3::X,
+        }),
+        start: 0,
+        end: 1,
+        faces: vec![],
+        sources: vec![],
+    });
+    let keep = (
+        5,
+        PCurve::Affine {
+            origin: Vec2::ZERO,
+            dir: Vec2::new(1., 0.),
+        },
+    );
+    let drop = (
+        6,
+        PCurve::Affine {
+            origin: Vec2::new(0., 1e-2),
+            dir: Vec2::new(1., 0.),
+        },
+    );
+    raw.pcurves.insert(7, vec![keep.clone(), drop]);
+    let builder = Builder::new(&raw, &[(0.0, 1.0)], &[], &[(0, 1)]);
+    assert_eq!(builder.pcurves[0], vec![keep]);
 }
 
 /// Moves the cap seam of bound `k` of face `f`, just turned, to the other pole. A sphere face
@@ -3053,7 +3111,7 @@ pub(super) fn faces_of(text: &[u8]) -> Result<Brep> {
     }
     let mut raw = own_nappes(without_split(rd.raw, &rd.splits))?;
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut bld = Builder::new(&raw, &ranges, &[]);
+    let mut bld = Builder::new(&raw, &ranges, &[], &[]);
     for f in &raw.faces {
         bld.face(f)?;
     }
@@ -3304,7 +3362,12 @@ fn build_shells(
     ranges: &[(f64, f64)],
     tolerated: Option<&heal::Tolerated>,
 ) -> Result<(Brep, Vec<ShellId>)> {
-    let mut bld = Builder::new(raw, ranges, tolerated.map_or(&[], |t| &t.replaced));
+    let mut bld = Builder::new(
+        raw,
+        ranges,
+        tolerated.map_or(&[], |t| &t.replaced),
+        tolerated.map_or(&[], |t| &t.dropped_pcurves),
+    );
     for (&v, &x) in &raw.held {
         bld.b.set_vertex_tolerance(bld.vertices[v], x);
     }
