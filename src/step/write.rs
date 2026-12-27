@@ -1769,6 +1769,57 @@ fn whole_fans(b: &Brep, v: VertexId, mut fans: Vec<Vec<CoedgeId>>) -> Vec<Vec<Co
             _ => i += 1,
         }
     }
+    // Two fans round a non-radial vertex that share a face on different loops (e.g. an inner loop
+    // tangent to an outer loop) or across a seam edge of that face belong to the same piece and
+    // must share one `VERTEX_POINT`. Two fans visiting the same non-seam loop of one face are a
+    // pinched corner on a single wire and stay separate `VERTEX_POINT`s so the wire stays simple.
+    let has_radial = fans.iter().flatten().any(|&c| {
+        if b.edge_uses(b.coedge(c).edge).len() > 2 {
+            return true;
+        }
+        let cs = &b.lp(b.coedge(c).lp).coedges;
+        cs.iter()
+            .position(|&x| x == c)
+            .is_some_and(|k| b.edge_uses(b.coedge(cs[(k + 1) % cs.len()]).edge).len() > 2)
+    });
+    let on_face_seam = |c: CoedgeId| {
+        let f = b.coedge_face(c);
+        let is_seam = |x: CoedgeId| {
+            b.partner(x)
+                .is_some_and(|p| p != x && b.coedge_face(p) == f)
+        };
+        if is_seam(c) {
+            return true;
+        }
+        let cs = &b.lp(b.coedge(c).lp).coedges;
+        cs.iter()
+            .position(|&x| x == c)
+            .is_some_and(|k| is_seam(cs[(k + 1) % cs.len()]))
+    };
+    if !has_radial && fans.len() > 1 {
+        let mut i = 0;
+        while i < fans.len() {
+            let entries_i: Vec<_> = fans[i]
+                .iter()
+                .map(|&c| (b.coedge_face(c), b.coedge(c).lp, on_face_seam(c)))
+                .collect();
+            if let Some(j) = ((i + 1)..fans.len()).find(|&j| {
+                fans[j].iter().any(|&c| {
+                    let f = b.coedge_face(c);
+                    let lp = b.coedge(c).lp;
+                    let seam_c = on_face_seam(c);
+                    entries_i
+                        .iter()
+                        .any(|&(fi, lpi, seami)| fi == f && (lpi != lp || seami || seam_c))
+                })
+            }) {
+                let rest = fans.remove(j);
+                fans[i].extend(rest);
+            } else {
+                i += 1;
+            }
+        }
+    }
     fans
 }
 

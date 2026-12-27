@@ -2768,7 +2768,7 @@ fn a_cut_beside_an_edge_where_its_faces_cross_at_a_small_angle_is_that_edge() {
     let cut = w.base_pieces[w.bases.len() - 1].clone();
     assert!(cut.len() == 1 && joins(cut[0]), "{cut:?}");
     let edge = (0..w.pieces.len())
-        .find(|&pi| matches!(w.bases[w.pieces[pi].base].kind, BaseKind::Edge) && joins(pi))
+        .find(|&pi| matches!(w.bases[w.pieces[pi].base].kind, BaseKind::Edge(_)) && joins(pi))
         .unwrap();
     assert_eq!(w.canon[cut[0]], w.canon[edge]);
 }

@@ -771,7 +771,7 @@ struct Base {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BaseKind {
-    Edge,
+    Edge(usize),
     /// The intersection of faces `fa` and `fb`.
     Cut {
         fa: usize,
@@ -1256,9 +1256,10 @@ impl<'a> Work<'a> {
         }
         for &side in sides {
             let b = breps[side];
+            let prior = w.pool.len();
             w.vmap[side] = b
                 .vertex_ids()
-                .map(|v| w.vertex_with(b.vertex(v).point, b.vertex_tolerance(v)))
+                .map(|v| w.vertex_before(b.vertex(v).point, b.vertex_tolerance(v), prior))
                 .collect();
             for e in b.edge_ids() {
                 let edge = b.edge(e);
@@ -1280,7 +1281,7 @@ impl<'a> Work<'a> {
                     pole: b.vertex(edge.start).point,
                     closed: edge.start == edge.end,
                     bbox,
-                    kind: BaseKind::Edge,
+                    kind: BaseKind::Edge(side),
                     tol: b.edge_tolerance(e),
                 });
             }
@@ -1354,7 +1355,14 @@ impl<'a> Work<'a> {
 
     /// The pool vertex that `p`, with tolerance `t`, coincides with, or a new one.
     fn vertex_with(&mut self, p: Point3, t: f64) -> usize {
-        if let Some(i) = self.coincident_vertex(p, t) {
+        self.vertex_before(p, t, self.pool.len())
+    }
+
+    /// Like [`Self::vertex_with`], matching only against pool vertices with index `< limit`.
+    /// Used when loading input bodies so two distinct vertices of one tolerant body are never
+    /// collapsed onto each other before meeting another body.
+    fn vertex_before(&mut self, p: Point3, t: f64, limit: usize) -> usize {
+        if let Some(i) = self.coincident_vertex_before(p, t, limit) {
             return i;
         }
         self.pool.push(p);
@@ -1368,14 +1376,24 @@ impl<'a> Work<'a> {
         i
     }
 
-    /// The nearest pool vertex within the sum of its tolerance and `t` of `p` (D. J. Jackson,
-    /// "Boundary representation modelling with local tolerances", Solid Modeling '95; "Jackson
-    /// 1995" below).
+    fn coincident_vertex(&mut self, p: Point3, t: f64) -> Option<usize> {
+        self.coincident_vertex_before(p, t, self.pool.len())
+    }
+
+    /// The nearest pool vertex with index `< limit` within the sum of its tolerance and `t` of
+    /// `p` (D. J. Jackson, "Boundary representation modelling with local tolerances", Solid
+    /// Modeling '95; "Jackson 1995" below).
     /// Where either is tolerant, the vertex's tolerance grows to hold `p`'s sphere, as every curve
     /// that ends at `p` must end within it, but never past the inputs' widest.
-    fn coincident_vertex(&mut self, p: Point3, t: f64) -> Option<usize> {
+    fn coincident_vertex_before(&mut self, p: Point3, t: f64, limit: usize) -> Option<usize> {
+        if limit == 0 {
+            return None;
+        }
         let mut best: Option<(f64, usize)> = None;
         let mut consider = |i: usize| {
+            if i >= limit {
+                return;
+            }
             let d = self.pool[i].dist(p);
             if d <= tol::between(t, self.vtol[i]) && best.is_none_or(|b| d < b.0) {
                 best = Some((d, i));
@@ -3347,7 +3365,7 @@ impl<'a> Work<'a> {
         let mut inside = Vec::new();
         let rank = match base.kind {
             // Input edges are split in input order; the earlier piece wins a tie in `dedup`.
-            BaseKind::Edge => 0,
+            BaseKind::Edge(_) => 0,
             // A tangent curve cuts both faces as any other: where the result keeps both, the
             // pieces touch along it, an edge four faces use; where it keeps one, the two halves of
             // that face merge again across it.
@@ -3398,7 +3416,7 @@ impl<'a> Work<'a> {
                 let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
                 crossing_spread(sa, sb, q, dir, t)
             }
-            BaseKind::Edge => 0.0,
+            BaseKind::Edge(_) => 0.0,
         }
     }
 
@@ -3536,7 +3554,18 @@ impl<'a> Work<'a> {
         for group in by_ends.values() {
             for (k, &i) in group.iter().enumerate() {
                 for &j in &group[k + 1..] {
-                    if self.pieces[i].base == self.pieces[j].base {
+                    let (bi, bj) = (self.pieces[i].base, self.pieces[j].base);
+                    if bi == bj {
+                        continue;
+                    }
+                    if let (BaseKind::Edge(si), BaseKind::Edge(sj)) =
+                        (self.bases[bi].kind, self.bases[bj].kind)
+                        && si == sj
+                        && self.base_pieces[bi].len() == 1
+                        && self.base_pieces[bj].len() == 1
+                        && self.pieces[i].v0 < self.inputs
+                        && self.pieces[i].v1 < self.inputs
+                    {
                         continue;
                     }
                     let pj = &self.pieces[j];
