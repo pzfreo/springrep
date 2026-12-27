@@ -1309,6 +1309,11 @@ impl<'g, 'a> Reader<'g, 'a> {
     /// edge is split at the parameter nearest the pole, so one that passes through the same pole
     /// twice is split at one of the two only.
     fn split_at_poles(&mut self, surface: &Surface, bounds: &mut [(bool, Vec<Use>)]) {
+        let near = self
+            .geo
+            .uncertainty()
+            .unwrap_or(tol::LINEAR)
+            .clamp(tol::LINEAR, 1e-4);
         for pole in poles(surface) {
             loop {
                 let mut found = None;
@@ -1316,7 +1321,13 @@ impl<'g, 'a> Reader<'g, 'a> {
                     for u in uses {
                         let e = &self.raw.edges[u.edge];
                         let (ps, pe) = (self.raw.points[e.start], self.raw.points[e.end]);
-                        if ps.dist(pole) <= tol::LINEAR || pe.dist(pole) <= tol::LINEAR {
+                        let chord = ps.dist(pe);
+                        let end_tol = if chord > 0.0 {
+                            near.min(0.1 * chord).max(tol::LINEAR)
+                        } else {
+                            tol::LINEAR
+                        };
+                        if ps.dist(pole) <= end_tol || pe.dist(pole) <= end_tol {
                             continue;
                         }
                         let Some((t0, t1)) = edge_range(&e.curve, ps, pe, e.start == e.end) else {
@@ -2080,7 +2091,7 @@ fn coincides_with_twin(uses: &[Use], acc: &[Track], k: usize, uvs: &[Vec2]) -> b
 /// through a cone's apex passes from one nappe to the other, and the reader keeps a cone face on
 /// one; loops through the pole of a surface of revolution, a spindle torus or a spline are not yet
 /// tracked there.
-fn poles(s: &Surface) -> Vec<Point3> {
+pub(super) fn poles(s: &Surface) -> Vec<Point3> {
     match s {
         Surface::Sphere(sp) => {
             let (o, z) = (sp.frame.origin, sp.frame.z);

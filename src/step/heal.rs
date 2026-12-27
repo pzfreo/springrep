@@ -2662,6 +2662,74 @@ fn collapse_degenerate_strip_faces(
     moved
 }
 
+/// Snaps vertices that sit just off a surface pole (within the file's uncertainty) onto the
+/// exact pole when doing so does not worsen their gap to any incident face or curve, so the pole's
+/// degenerate parameter span is recognised without introducing sub-tolerance stub edges.
+fn snap_near_pole_vertices(raw: &mut Raw, stated: Option<f64>) -> Option<Healed> {
+    let limit = stated.unwrap_or(1e-5).clamp(tol::LINEAR, 1e-4);
+    let mut moved: Option<Healed> = None;
+    let n_faces = raw.faces.len();
+    for f in 0..n_faces {
+        let poles = super::topology::poles(&raw.faces[f].surface);
+        if poles.is_empty() {
+            continue;
+        }
+        let mut verts = Vec::new();
+        for (_, uses) in &raw.faces[f].bounds {
+            for u in uses {
+                let ed = &raw.edges[u.edge];
+                verts.push(ed.start);
+                verts.push(ed.end);
+            }
+        }
+        verts.sort_unstable();
+        verts.dedup();
+        for v in verts {
+            let old_p = raw.points[v];
+            let Some(pole) = poles.iter().copied().find(|&p| {
+                let d = old_p.dist(p);
+                d > tol::LINEAR && d <= limit
+            }) else {
+                continue;
+            };
+            let mut old_worst = 0.0_f64;
+            let mut new_worst = 0.0_f64;
+            let mut incident_faces = Vec::new();
+            for ed in &raw.edges {
+                if ed.start != v && ed.end != v {
+                    continue;
+                }
+                let t_old = param_of(&ed.curve, old_p);
+                let t_new = param_of(&ed.curve, pole);
+                old_worst = old_worst.max(ed.curve.eval(t_old).dist(old_p));
+                new_worst = new_worst.max(ed.curve.eval(t_new).dist(pole));
+                incident_faces.extend_from_slice(&ed.faces);
+            }
+            incident_faces.sort_unstable();
+            incident_faces.dedup();
+            for fi in incident_faces {
+                let s = &raw.faces[fi].surface;
+                old_worst = old_worst.max(surface_gap(s, old_p));
+                new_worst = new_worst.max(surface_gap(s, pole));
+            }
+            if new_worst <= old_worst.max(tol::LINEAR) {
+                let shift = old_p.dist(pole);
+                raw.points[v] = pole;
+                moved = farther_move(
+                    moved,
+                    Some(Healed {
+                        moved: shift,
+                        at: pole,
+                        what: format!("vertex #{}", raw.vertex_ids[v]),
+                        surfaces: 0.0,
+                    }),
+                );
+            }
+        }
+    }
+    moved
+}
+
 /// Resolves tiny numerical overlaps at zero-angle tangent cusps between two circular arcs on a
 /// planar face: when two nearly externally/internally tangent circles overlap by sub-micron noise
 /// and their shared vertex sits on the overlapping side of the two circle-circle intersections,
@@ -2725,7 +2793,7 @@ fn fix_tangent_circle_cusps(raw: &mut Raw) -> Option<Healed> {
                     continue;
                 }
                 let a_dist = (ra * ra - rb * rb + d * d) / (2.0 * d);
-                let h = (ra * ra - a_dist * a_dist).max(0.0).sqrt();
+                let h = ((ra + a_dist) * (ra - a_dist)).max(0.0).sqrt();
                 if h <= 1e-9 || 2.0 * h > 5e-3 {
                     continue;
                 }
@@ -3150,7 +3218,8 @@ pub(super) fn tolerate(
     const MAX_ROUNDS: usize = 64;
     let collapse_limit = stated.unwrap_or(1e-2).min(MAX_HEAL);
     let mut pre_replaced: Vec<usize> = Vec::new();
-    let mut extra_moved: Option<Healed> = fix_tangent_circle_cusps(raw);
+    let mut extra_moved: Option<Healed> = snap_near_pole_vertices(raw, stated);
+    extra_moved = farther_move(extra_moved, fix_tangent_circle_cusps(raw));
     extra_moved = farther_move(
         extra_moved,
         zip_crossed_face_tips(ctx, raw, &mut pre_replaced),
@@ -4294,5 +4363,60 @@ mod tests {
             "short-ended edge should be refitted"
         );
         assert_eq!(t.vertices[0], tol::LINEAR);
+    }
+
+    #[test]
+    fn a_vertex_just_off_a_sphere_pole_snaps_to_the_pole() {
+        use crate::geom::Sphere;
+        use crate::step::topology::{RawEdge, RawFace, Use};
+
+        // Radius-2 sphere centred at the origin with its north pole at (0, 0, 2). Vertex #1 sits
+        // 3e-7 mm off the pole on the meridian circle in the XZ plane, well within stated
+        // uncertainty 1e-3 mm. Snapping it onto the exact pole removes the pole offset without
+        // worsening any curve or face gap.
+        let r = 2.0_f64;
+        let off = 3e-7_f64;
+        let pole = Point3::new(0.0, 0.0, r);
+        let near_pole = Point3::new(off, 0.0, (r * r - off * off).sqrt());
+        let eq = Point3::new(r, 0.0, 0.0);
+        let meridian = Curve::Circle(Circle {
+            frame: Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap(),
+            radius: r,
+        });
+        let mut raw = Raw {
+            points: vec![eq, near_pole],
+            vertex_ids: vec![1, 2],
+            vertex_sources: vec![vec![1], vec![2]],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: Surface::Sphere(Sphere {
+                frame: Frame::WORLD,
+                radius: r,
+            }),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: false,
+                }],
+            )],
+            points: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve: meridian,
+            start: 0,
+            end: 1,
+            faces: vec![0],
+            sources: vec![],
+        });
+
+        let healed = snap_near_pole_vertices(&mut raw, Some(1e-3)).expect("pole vertex snaps");
+        assert!(raw.points[1].dist(pole) <= 1e-12, "pt={:?}", raw.points[1]);
+        assert!((healed.moved - off).abs() < 1e-10);
     }
 }
