@@ -556,15 +556,17 @@ pub(super) fn merge_group(
     }
     let mids: Vec<Vec2> = trims.iter().map(|t| t.mid_uv(s)).collect();
     let mut inside = vec![false; trims.len()];
+    let non_periodic = s.u_period().is_none() && s.v_period().is_none();
     for i in 0..trims.len() {
         for j in i + 1..trims.len() {
             // A contact stays: the merged face runs along it both ways, as along a seam.
-            if trims[i].piece == trims[j].piece
-                && !contact.contains(&trims[i].piece)
-                && uv_gap(s, mids[i], mids[j]) <= 1e-5
-            {
-                inside[i] = true;
-                inside[j] = true;
+            if trims[i].piece == trims[j].piece && !contact.contains(&trims[i].piece) {
+                if uv_gap(s, mids[i], mids[j]) <= 1e-5 {
+                    inside[i] = true;
+                    inside[j] = true;
+                } else if non_periodic {
+                    return None;
+                }
             }
         }
     }

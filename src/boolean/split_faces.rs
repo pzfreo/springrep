@@ -327,7 +327,7 @@ impl Work<'_> {
         let bi = self.pieces[pi].base;
         match self.bases[bi].kind {
             BaseKind::Cut { fa, .. } => fa == fi,
-            BaseKind::Edge => self.edge_base[1].contains(&bi),
+            BaseKind::Edge(_) => self.edge_base[1].contains(&bi),
         }
     }
 
