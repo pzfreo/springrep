@@ -809,7 +809,14 @@ fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result
             return unsupported("moving a corner whose planes do not meet at one point");
         };
         shifted[v.index()] = q.dist(p) > 0.0;
-        verts.push(out.add_vertex(q));
+        let nv = out.add_vertex(q);
+        if !shifted[v.index()] {
+            let vt = b.vertex_tolerance(v);
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(nv, vt);
+            }
+        }
+        verts.push(nv);
     }
     let mut edge_faces: HashMap<EdgeId, Vec<FaceId>> = HashMap::default();
     for f in b.face_ids() {
@@ -2289,7 +2296,14 @@ fn move_faces_carried(
             return unsupported("moving a corner whose faces' new surfaces do not meet near it");
         };
         shifted[v.index()] = q.dist(p) > 0.0;
-        verts.push(out.add_vertex(q));
+        let nv = out.add_vertex(q);
+        if !shifted[v.index()] {
+            let vt = b.vertex_tolerance(v);
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(nv, vt);
+            }
+        }
+        verts.push(nv);
     }
     let mut flipped = vec![false; b.edge_ids().count()];
     let mut rebuilt = vec![false; b.edge_ids().count()];

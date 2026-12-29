@@ -3205,10 +3205,17 @@ fn built(
             .iter()
             .any(|e| matches!(&e.curve, Curve::Nurbs(n) if n.weights().is_some()));
         heal::heal_remembering(ctx, &mut raw, &mut memo).and_then(|(ranges, healed)| {
-            let lost_rational = had_rational
+            let lost_rational = (had_rational
                 && file.edges.iter().zip(&raw.edges).any(|(a, b)| {
                     matches!(&a.curve, Curve::Nurbs(n) if n.weights().is_some())
                         && !matches!(&b.curve, Curve::Nurbs(n) if n.weights().is_some())
+                }))
+                || file.edges.iter().zip(&raw.edges).any(|(a, b)| {
+                    a.curve != b.curve
+                        && file.pcurves.get(&a.id).is_some_and(|ps| {
+                            ps.iter()
+                                .any(|(_, pc)| matches!(pc, PCurve::Rational { .. }))
+                        })
                 });
             let moved_nurbs =
                 file.faces.iter().zip(&raw.faces).any(|(a, b)| {

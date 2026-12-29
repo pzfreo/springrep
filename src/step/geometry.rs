@@ -610,9 +610,9 @@ impl<'a> Geometry<'a> {
     }
 
     /// The surface `PCURVE` `id` lies on, and its curve in that surface's parameter plane over the
-    /// parameter of its edge's curve: a line, or a B-spline that is no rational one; `None` for
-    /// any other, or one this reader cannot read. Nothing of a read rests on it: a face takes it
-    /// only where it lies on its edge's curve.
+    /// parameter of its edge's curve: a line, or a polynomial/rational B-spline; `None` for any
+    /// other, or one this reader cannot read. Nothing of a read rests on it: a face takes it only
+    /// where it lies on its edge's curve.
     pub(super) fn pcurve(&self, id: u64) -> Option<(u64, PCurve)> {
         let a = self.params(id, "PCURVE").ok()?;
         let surface = self.reference(id, a.get(1)).ok()?;
@@ -688,9 +688,12 @@ impl<'a> Geometry<'a> {
                     });
                 }
             }
-            return BSpline::new(degree, knots, ctrl)
+            if let Ok(uv) = BSpline::new(degree, knots.clone(), ctrl.clone()) {
+                return Some(PCurve::Spline { uv });
+            }
+            return NurbsCurve::new(degree, knots, ctrl, None)
                 .ok()
-                .map(|uv| PCurve::Spline { uv });
+                .map(|uv| PCurve::Rational { uv: Box::new(uv) });
         }
         let a = e.part("LINE")?;
         let origin = self.coords_2d(self.reference(id, a.get(1)).ok()?, "CARTESIAN_POINT")?;

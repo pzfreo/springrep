@@ -776,8 +776,31 @@ impl Half {
                 .map(|uv| Vec2::new(uv.x, self.to_s(uv.y)))
                 .collect()
         };
-        let off = |t: f64, us: Vec2| surface.eval(us.x, self.to_v(us.y)).dist(curve.eval(t));
-        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off, PCURVE_FIT)?;
+        let edge_tol = b.edge_tolerance(b.coedge(c).edge);
+        let fit_budget = if edge_tol > tol::LINEAR {
+            PCURVE_FIT.max(0.01 * edge_tol).min(1e-4)
+        } else {
+            PCURVE_FIT
+        };
+        let off = |t: f64, us: Vec2| {
+            let p = curve.eval(t);
+            let uv = Vec2::new(us.x, self.to_v(us.y));
+            let q = surface.eval(uv.x, uv.y);
+            let d = q.dist(p);
+            if edge_tol <= tol::LINEAR || d <= fit_budget {
+                return d;
+            }
+            let foot_uv = surface.project_near(p, uv);
+            let foot_q = surface.eval(foot_uv.x, foot_uv.y);
+            let foot_to_p = foot_q.dist(p);
+            if !tol::within(foot_to_p, edge_tol + fit_budget, p) {
+                return d;
+            }
+            let foot_d = q.dist(foot_q);
+            let excess = (d - foot_to_p).max(0.0);
+            foot_d.max(excess)
+        };
+        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off, fit_budget)?;
         Some(Curve2::Spline {
             degree: fit.degree(),
             knots: fit.knots().to_vec(),
@@ -2495,11 +2518,16 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             return d;
         }
         // On a tolerant edge, the 3D curve itself stands up to `edge_tol` off `s`.
-        // Measure how far the fitted pcurve's surface point strays from the true foot on `s`.
+        // Measure how far the fitted pcurve's surface point strays from the true foot on `s`,
+        // rejecting wrong-sheet local minima whose foot is further from `p` than `edge_tol`.
         let foot_uv = s.project_near(p, uv);
         let foot_q = s.eval(foot_uv.x, foot_uv.y);
+        let foot_to_p = foot_q.dist(p);
+        if !tol::within(foot_to_p, edge_tol + fit_budget, p) {
+            return d;
+        }
         let foot_d = q.dist(foot_q);
-        let excess = (d - foot_q.dist(p)).max(0.0);
+        let excess = (d - foot_to_p).max(0.0);
         foot_d.max(excess)
     };
     let between = |uvs: &[Vec2]| {

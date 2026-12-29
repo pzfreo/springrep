@@ -336,8 +336,17 @@ pub(crate) fn through(
             None => None,
             Some(near) => {
                 // A corner carried onto an edge it did not touch splits the edge there.
-                if let Some(split) = splits::split_at_vertices(&near, CLOSED) {
-                    collapse(&split, CLOSED, &HashSet::default())
+                if let Some((split, split_touched)) = splits::split_at_vertices(&near, CLOSED) {
+                    collapse(&split, CLOSED, &HashSet::default()).map(
+                        |(next, kept, mut collapsed_dirty)| {
+                            for sf in split_touched {
+                                if let Some(nf) = kept[sf.index()] {
+                                    collapsed_dirty.insert(nf);
+                                }
+                            }
+                            (next, kept, collapsed_dirty)
+                        },
+                    )
                 } else {
                     let shrunk = if collapse(&near, CLOSED, &HashSet::default()).is_none() {
                         match at(s0) {
@@ -854,6 +863,17 @@ fn collapse(
             }
         }
     }
+    let mut max_vtol = vec![tol::LINEAR; nv];
+    for (k, &vid) in vids.iter().enumerate() {
+        let r = root(&mut parent, k);
+        max_vtol[r] = max_vtol[r].max(b.vertex_tolerance(vid));
+    }
+    let mut max_etol: Vec<f64> = eids.iter().map(|&e| b.edge_tolerance(e)).collect();
+    for (j, merged) in into.iter().enumerate() {
+        if let Some((i, _)) = *merged {
+            max_etol[i] = max_etol[i].max(b.edge_tolerance(eids[j]));
+        }
+    }
     let used: std::collections::BTreeSet<usize> = (0..nf)
         .filter(|&f| !gone[f])
         .flat_map(|f| loops[f].iter().flatten().map(|x| x.0).collect::<Vec<_>>())
@@ -864,7 +884,7 @@ fn collapse(
         let r = root(p, v.index());
         *verts.entry(r).or_insert_with(|| {
             let nv_id = out.add_vertex(b.vertex(vids[r]).point);
-            let vt = b.vertex_tolerance(vids[r]);
+            let vt = max_vtol[r];
             if vt > tol::LINEAR {
                 out.set_vertex_tolerance(nv_id, vt);
             }
@@ -884,7 +904,7 @@ fn collapse(
         let ne_id = match &x.curve {
             Some(c) => {
                 let id = out.add_edge(c.clone(), x.range, s, t);
-                let et = b.edge_tolerance(eids[i]);
+                let et = max_etol[i];
                 if et > tol::LINEAR {
                     out.set_edge_tolerance(id, et);
                 }
