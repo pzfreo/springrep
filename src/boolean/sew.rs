@@ -466,7 +466,9 @@ fn reaching(
 /// periodic analytic surfaces.
 fn surface_extent(s: &Surface) -> Option<(Vec2, Vec2)> {
     match s {
-        Surface::Nurbs(_) => extent(s),
+        Surface::Nurbs(_) => extent(s).filter(|&(lo, hi)| {
+            lo.x.is_finite() || hi.x.is_finite() || lo.y.is_finite() || hi.y.is_finite()
+        }),
         Surface::Ruled(_) => {
             let (u0, u1) = if s.u_period().is_some() {
                 (f64::NEG_INFINITY, f64::INFINITY)
@@ -719,14 +721,22 @@ fn on_surface(s: &Surface, t: &Trim, within: f64) -> bool {
         None => uv,
     };
     let Some(c) = &t.curve else {
-        return match ext {
-            Some(_) => [t.uv0, t.uv1].into_iter().all(|uv| {
-                let clamped = clamp_uv(uv);
-                let at = s.eval(clamped.x, clamped.y);
-                tol::within(at.dist(s.eval(uv.x, uv.y)), within, at)
-            }),
-            None => true,
-        };
+        return [t.uv0, t.uv1].into_iter().all(|uv| {
+            if let Some((lo, hi)) = ext {
+                let in_axis = |val: f64, a: f64, b: f64| {
+                    if !a.is_finite() || !b.is_finite() {
+                        return true;
+                    }
+                    let pad = 1e-9 * (b - a).abs().max(1.0);
+                    val >= a - pad && val <= b + pad
+                };
+                if !in_axis(uv.x, lo.x, hi.x) || !in_axis(uv.y, lo.y, hi.y) {
+                    return false;
+                }
+            }
+            let clamped = clamp_uv(uv);
+            tol::within(s.eval(clamped.x, clamped.y).dist(t.pole), within, t.pole)
+        });
     };
     let n = check::SAMPLES;
     let uvs = t.polyline(s, n);
