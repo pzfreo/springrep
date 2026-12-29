@@ -1346,6 +1346,24 @@ fn movement(file: &Raw, healed: &Raw, faces: &BTreeSet<usize>) -> Option<Healed>
                 );
             }
         }
+        if let (Surface::Nurbs(n0), Surface::Nurbs(_)) = (s0, s1) {
+            let ((u0, u1), (v0, v1)) = n0.domain();
+            for iu in 1..8 {
+                let u = u0 + (u1 - u0) * iu as f64 / 8.0;
+                for iv in 1..8 {
+                    let v = v0 + (v1 - v0) * iv as f64 / 8.0;
+                    let a = s0.eval(u, v);
+                    let uv = s1.project_near(a, Vec2::new(u, v));
+                    let b = s1.eval(uv.x, uv.y);
+                    surfaces = surfaces.max(a.dist(b));
+                    note(
+                        a.dist(b),
+                        b,
+                        format!("the surface of face #{}", file.faces[f].id),
+                    );
+                }
+            }
+        }
     }
     for (e, (a, b)) in file.edges.iter().zip(&healed.edges).enumerate() {
         if a.curve == b.curve {
@@ -1631,6 +1649,7 @@ fn file_uv(pc: &PCurve, t: f64) -> Option<Vec2> {
     match pc {
         PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
         PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
+        PCurve::Rational { uv } => Some(crate::topo::pcurve::nurbs_uv(uv, t)),
         PCurve::Projected { .. } => None,
     }
 }

@@ -6,7 +6,7 @@
 //! straight edges move with it. A move that would need anything else, or that turns a face inside
 //! out, is an error, never a solid with faces off their surfaces.
 
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -382,22 +382,36 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         None
     };
     let refuse = || unsupported("moving faces whose slabs do not make the moved solid");
-    let convex = crate::pick::convex_edges_in(ctx, b)?;
-    let concave = crate::pick::concave_edges_in(ctx, b)?;
+    // Build edge -> incident faces once in O(C) rather than scanning all coedges per edge (O(E²)),
+    // and collect only edges incident to faces in `by` in `EdgeId` order.
+    let mut edge_faces: Vec<Vec<FaceId>> = vec![Vec::new(); b.edge_ids().count()];
+    for c in b.coedge_ids() {
+        edge_faces[b.coedge(c).edge.index()].push(b.coedge_face(c));
+    }
+    let mut active_mask = vec![false; b.edge_ids().count()];
+    for (&f, &d) in by {
+        if d == 0.0 {
+            continue;
+        }
+        for &lp in &b.face(f).loops {
+            for &c in &b.lp(lp).coedges {
+                active_mask[b.coedge(c).edge.index()] = true;
+            }
+        }
+    }
     let outward = |f: FaceId, p: Point3| {
         let s = &b.face(f).surface;
         let uv = crate::measure::face_params(b, f, p);
         let n = s.normal(uv.x, uv.y);
         if b.face(f).reversed { -n } else { n }
     };
+    let mut classified: Option<(Vec<EdgeId>, Vec<EdgeId>)> = None;
     for e in b.edge_ids() {
+        if !active_mask[e.index()] {
+            continue;
+        }
         ctx.poll()?;
-        let uses: Vec<FaceId> = b
-            .coedge_ids()
-            .filter(|&c| b.coedge(c).edge == e)
-            .map(|c| b.coedge_face(c))
-            .collect();
-        let [f, g] = uses[..] else {
+        let [f, g] = edge_faces[e.index()][..] else {
             return refuse();
         };
         let (df, dg) = (
@@ -409,9 +423,20 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
         }
         let x = b.edge(e);
         let Some(c) = &x.curve else { continue };
-        let sharp = if df < 0.0 { &convex } else { &concave };
         let kept = if df != 0.0 && dg != 0.0 {
-            df == dg && (sharp.contains(&e) || !convex.contains(&e) && !concave.contains(&e))
+            if df != dg {
+                false
+            } else {
+                let (convex, concave) = match &classified {
+                    Some(cc) => cc,
+                    None => classified.insert((
+                        crate::pick::convex_edges_in(ctx, b)?,
+                        crate::pick::concave_edges_in(ctx, b)?,
+                    )),
+                };
+                let sharp = if df < 0.0 { convex } else { concave };
+                sharp.contains(&e) || !convex.contains(&e) && !concave.contains(&e)
+            }
         } else {
             (0..=4).all(|k| {
                 let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k as f64 / 4.0);
@@ -436,25 +461,35 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
             let wall = b.face(stays);
             let dom = if d < 0.0
                 && by.len() == 1
-                && convex.contains(&e)
                 && matches!(b.face(moved).surface, Surface::Plane(_))
                 && matches!(wall.surface, Surface::Plane(_))
                 && wall.loops.len() > 1
             {
-                let loops = wall
-                    .loops
-                    .iter()
-                    .zip(dom.loops)
-                    .filter_map(|(&lp, trims)| {
-                        let opening = lp != wall.loops[0]
-                            && b.lp(lp)
-                                .coedges
-                                .iter()
-                                .all(|&c| convex.contains(&b.coedge(c).edge));
-                        (!opening).then_some(trims)
-                    })
-                    .collect();
-                crate::boolean::domain::Domain::new(dom.surface, dom.reversed, loops)
+                let (convex, _) = match &classified {
+                    Some(cc) => cc,
+                    None => classified.insert((
+                        crate::pick::convex_edges_in(ctx, b)?,
+                        crate::pick::concave_edges_in(ctx, b)?,
+                    )),
+                };
+                if convex.contains(&e) {
+                    let loops = wall
+                        .loops
+                        .iter()
+                        .zip(dom.loops)
+                        .filter_map(|(&lp, trims)| {
+                            let opening = lp != wall.loops[0]
+                                && b.lp(lp)
+                                    .coedges
+                                    .iter()
+                                    .all(|&c| convex.contains(&b.coedge(c).edge));
+                            (!opening).then_some(trims)
+                        })
+                        .collect();
+                    crate::boolean::domain::Domain::new(dom.surface, dom.reversed, loops)
+                } else {
+                    dom
+                }
             } else {
                 dom
             };
@@ -465,9 +500,9 @@ fn slabbed(ctx: &Ctx, b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                     b.lp(lp).coedges.iter().map(|&c| b.coedge(c).edge).collect();
                 edges.contains(&e)
                     && edges.iter().all(|&h| {
-                        b.coedge_ids()
-                            .filter(|&c| b.coedge(c).edge == h)
-                            .map(|c| b.coedge_face(c))
+                        edge_faces[h.index()]
+                            .iter()
+                            .copied()
                             .any(|k| k != stays && by.get(&k) == Some(&d))
                     })
             });
@@ -755,7 +790,12 @@ fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result
         let faces = around.get(&v).cloned().unwrap_or_default();
         let p = b.vertex(v).point;
         if !faces.iter().any(|f| moved.contains_key(f)) {
-            verts.push(out.add_vertex(p));
+            let nv = out.add_vertex(p);
+            let vt = b.vertex_tolerance(v);
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(nv, vt);
+            }
+            verts.push(nv);
             continue;
         }
         let mut planes = Vec::new();
@@ -811,12 +851,20 @@ fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result
             _ if touched => {
                 return unsupported("moving a face bounded by a curved edge");
             }
-            Some(c) => out.add_edge(c.clone(), x.range, s, t),
+            Some(c) => {
+                let ne = out.add_edge(c.clone(), x.range, s, t);
+                let et = b.edge_tolerance(e);
+                if et > tol::LINEAR {
+                    out.set_edge_tolerance(ne, et);
+                }
+                ne
+            }
             None => out.add_degenerate_edge(s, x.range),
         };
         edges.push(id);
     }
     let mut faces = Vec::new();
+    let mut modified: HashSet<FaceId> = HashSet::default();
     for f in b.face_ids() {
         ctx.poll()?;
         let face = b.face(f);
@@ -826,8 +874,9 @@ fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result
         };
         let plane = plane_of(&surface);
         let nf = out.add_face(surface, face.reversed, face.names.clone());
+        let mut same = !moved.contains_key(&f);
         for &lp in &face.loops {
-            let specs = b
+            let specs: Vec<CoedgeSpec> = b
                 .lp(lp)
                 .coedges
                 .iter()
@@ -849,7 +898,21 @@ fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result
                     }
                 })
                 .collect();
+            same = same
+                && specs.iter().zip(&b.lp(lp).coedges).all(|(spec, &c)| {
+                    let ce = b.coedge(c).edge;
+                    let x = b.edge(ce);
+                    !rebuilt[ce.index()]
+                        && spec.pcurve == b.coedge(c).pcurve
+                        && !shifted[x.start.index()]
+                        && !shifted[x.end.index()]
+                });
             out.add_loop(nf, specs);
+        }
+        if same && keep_memos() {
+            out.share_memo(nf, b.shared_memo(f));
+        } else {
+            modified.insert(nf);
         }
         faces.push((f, nf));
     }
@@ -866,7 +929,7 @@ fn move_planes_in(ctx: &Ctx, b: &Brep, moved: &HashMap<FaceId, Frame>) -> Result
         out.add_solid_of(b.solid(so).shells.clone(), b.solid(so).outer);
     }
     out.pair_radial();
-    let issues = check::check_in(ctx, &out)?;
+    let issues = check::check_modified_to_first_in(ctx, &out, &modified)?;
     if issues.is_empty() {
         Ok(out)
     } else {
@@ -2182,7 +2245,12 @@ fn move_faces_carried(
         let faces = around.get(&v).cloned().unwrap_or_default();
         let p = b.vertex(v).point;
         if !faces.iter().any(|f| moved.contains_key(f)) {
-            verts.push(out.add_vertex(p));
+            let nv = out.add_vertex(p);
+            let vt = b.vertex_tolerance(v);
+            if vt > tol::LINEAR {
+                out.set_vertex_tolerance(nv, vt);
+            }
+            verts.push(nv);
             continue;
         }
         let on: Vec<&Surface> = faces.iter().map(|&f| surface_of(f)).collect();
@@ -2241,7 +2309,12 @@ fn move_faces_carried(
             continue;
         };
         if !touched {
-            edges.push(out.add_edge(old.clone(), x.range, s, t));
+            let ne = out.add_edge(old.clone(), x.range, s, t);
+            let et = b.edge_tolerance(e);
+            if et > tol::LINEAR {
+                out.set_edge_tolerance(ne, et);
+            }
+            edges.push(ne);
             continue;
         }
         rebuilt[e.index()] = true;
@@ -2563,6 +2636,7 @@ fn move_faces_carried(
         edges.push(out.add_edge(c.clone(), (lo, hi), start, end));
     }
     let mut faces = Vec::new();
+    let mut modified: HashSet<FaceId> = HashSet::default();
     for f in b.face_ids() {
         ctx.poll()?;
         let face = b.face(f);
@@ -2616,10 +2690,15 @@ fn move_faces_carried(
                         && !moved.contains_key(&f)
                         && surface.u_period().is_none()
                         && surface.v_period().is_none()
-                        && let PCurve::Spline { uv } = &co.pcurve
+                        && matches!(&co.pcurve, PCurve::Spline { .. } | PCurve::Rational { .. })
                     {
-                        let end = uv.eval(if reversed { x.range.0 } else { x.range.1 });
-                        last = Some(Vec2::new(end.x, end.y));
+                        let t_end = if reversed { x.range.0 } else { x.range.1 };
+                        let end = match &co.pcurve {
+                            PCurve::Spline { uv } => crate::topo::pcurve::spline_uv(uv, t_end),
+                            PCurve::Rational { uv } => crate::topo::pcurve::nurbs_uv(uv, t_end),
+                            _ => unreachable!(),
+                        };
+                        last = Some(end);
                         co.pcurve.clone()
                     } else if changed || rebuilt[co.edge.index()] {
                         let from = if reversed { x.end } else { x.start };
@@ -2675,6 +2754,8 @@ fn move_faces_carried(
         // boolean passes through uncut.
         if same && keep_memos() {
             out.share_memo(nf, b.shared_memo(f));
+        } else {
+            modified.insert(nf);
         }
         faces.push((f, nf));
     }
@@ -2691,7 +2772,7 @@ fn move_faces_carried(
         out.add_solid_of(b.solid(so).shells.clone(), b.solid(so).outer);
     }
     out.pair_radial();
-    let issues = check::check_in(ctx, &out)?;
+    let issues = check::check_modified_to_first_in(ctx, &out, &modified)?;
     if issues.is_empty() {
         Ok(out)
     } else {

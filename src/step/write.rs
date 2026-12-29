@@ -777,7 +777,7 @@ impl Half {
                 .collect()
         };
         let off = |t: f64, us: Vec2| surface.eval(us.x, self.to_v(us.y)).dist(curve.eval(t));
-        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off)?;
+        let fit = fitted(edge.range, sampled, |_| None::<NoPoint>, off, PCURVE_FIT)?;
         Some(Curve2::Spline {
             degree: fit.degree(),
             knots: fit.knots().to_vec(),
@@ -2393,6 +2393,18 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             weights: None,
         });
     }
+    if let PCurve::Rational { uv } = &co.pcurve {
+        return Some(Curve2::Spline {
+            degree: uv.degree(),
+            knots: uv.knots().to_vec(),
+            ctrl: uv
+                .control_points()
+                .iter()
+                .map(|p| placed(Vec2::new(p.x, p.y)))
+                .collect(),
+            weights: uv.weights().map(<[f64]>::to_vec),
+        });
+    }
     if let Surface::Plane(pl) = s {
         let local = |p: Point3| {
             let d = p - pl.frame.origin;
@@ -2469,13 +2481,33 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             });
         }
     }
-    let off = |t: f64, uv: Vec2| s.eval(uv.x, uv.y).dist(curve.eval(t));
+    let edge_tol = b.edge_tolerance(co.edge);
+    let fit_budget = if edge_tol > tol::LINEAR {
+        PCURVE_FIT.max(0.01 * edge_tol).min(1e-4)
+    } else {
+        PCURVE_FIT
+    };
+    let off = |t: f64, uv: Vec2| {
+        let p = curve.eval(t);
+        let q = s.eval(uv.x, uv.y);
+        let d = q.dist(p);
+        if edge_tol <= tol::LINEAR || d <= fit_budget {
+            return d;
+        }
+        // On a tolerant edge, the 3D curve itself stands up to `edge_tol` off `s`.
+        // Measure how far the fitted pcurve's surface point strays from the true foot on `s`.
+        let foot_uv = s.project_near(p, uv);
+        let foot_q = s.eval(foot_uv.x, foot_uv.y);
+        let foot_d = q.dist(foot_q);
+        let excess = (d - foot_q.dist(p)).max(0.0);
+        foot_d.max(excess)
+    };
     let between = |uvs: &[Vec2]| {
         let start = if co.reversed { uvs.last() } else { uvs.first() };
         let put = b.uv_between(c, *start?)?;
         Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
     };
-    let fit = fitted((t0, t1), sampled, between, off)?;
+    let fit = fitted((t0, t1), sampled, between, off, fit_budget)?;
     Some(Curve2::Spline {
         degree: fit.degree(),
         knots: fit.knots().to_vec(),
@@ -2502,6 +2534,7 @@ fn fitted<P: Fn([UvAt; 2], f64) -> Option<Vec2>>(
     sampled: impl Fn(&[f64]) -> Vec<Vec2>,
     between: impl Fn(&[Vec2]) -> Option<P>,
     off: impl Fn(f64, Vec2) -> f64,
+    fit_budget: f64,
 ) -> Option<BSpline> {
     let mut ts: Vec<f64> = (0..=8).map(|i| t0 + (t1 - t0) * i as f64 / 8.0).collect();
     let mut uvs = sampled(&ts);
@@ -2518,7 +2551,7 @@ fn fitted<P: Fn([UvAt; 2], f64) -> Option<Vec2>>(
         // stray peaking between them still stays within half: read at three against half, one
         // reached 5.2e-8 on a lofted helical gear.
         let strays: Vec<bool> = (ts.windows(2))
-            .map(|w| (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > PCURVE_FIT))
+            .map(|w| (1..8).any(|i| off(w[0] + (w[1] - w[0]) * i as f64 / 8.0) > fit_budget))
             .collect();
         let more = strays.iter().filter(|&&stray| stray).count();
         if more == 0 {
@@ -3077,7 +3110,14 @@ mod tests {
                 None
             })
         };
-        fitted((0.0, 1.0), whole, refuse, |t, uv| uv.dist(on(t))).unwrap();
+        fitted(
+            (0.0, 1.0),
+            whole,
+            refuse,
+            |t, uv| uv.dist(on(t)),
+            PCURVE_FIT,
+        )
+        .unwrap();
         assert!(sampled.get() > 2, "{sampled:?}");
         assert_eq!(asked.get(), 1);
     }
@@ -3094,7 +3134,7 @@ mod tests {
             })
         };
         let whole = |ts: &[f64]| ts.iter().map(|&t| on(t)).collect();
-        assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0).is_none());
+        assert!(fitted((0.0, 1.0), whole, put, |_, _| 1.0, PCURVE_FIT).is_none());
         assert!(asked.get() <= MAX_PCURVE_SAMPLES, "{asked:?}");
     }
 

@@ -655,11 +655,12 @@ impl<'a> Geometry<'a> {
 
     fn curve_2d(&self, id: u64) -> Option<PCurve> {
         let e = self.entity(id).ok()?;
-        if e.has(SPLINE_CURVES[0]) && !e.has("RATIONAL_B_SPLINE_CURVE") {
-            let k = self.params(id, SPLINE_CURVES[0]).ok()?;
+        if let Some(&kind) = SPLINE_CURVES.iter().find(|&&k| e.has(k)) {
+            let k = self.params(id, kind).ok()?;
+            let written = kind == SPLINE_CURVES[0];
             let (head, knots): (&[Param], &[Param]) = match e.part("B_SPLINE_CURVE") {
                 Some(h) => (h, k),
-                None if k.len() >= 9 => (&k[1..6], &k[6..]),
+                None if k.len() >= if written { 9 } else { 6 } => (&k[1..6], &k[6..]),
                 None => return None,
             };
             let degree = self.degree(id, head.first()).ok()?;
@@ -672,7 +673,21 @@ impl<'a> Geometry<'a> {
                     Some(Vec3::new(q.x, q.y, 0.0))
                 })
                 .collect::<Option<Vec<Vec3>>>()?;
-            let knots = self.knot_vector(id, knots.first(), knots.get(1)).ok()?;
+            let knots = if written {
+                self.knot_vector(id, knots.first(), knots.get(1)).ok()?
+            } else {
+                implied_knots(id, kind, degree, ctrl.len()).ok()?
+            };
+            if let Some(w) = e.part("RATIONAL_B_SPLINE_CURVE") {
+                let weights = self.reals(id, w.first()).ok()?;
+                let nurbs =
+                    NurbsCurve::new(degree, knots.clone(), ctrl.clone(), Some(weights)).ok()?;
+                if nurbs.weights().is_some() {
+                    return Some(PCurve::Rational {
+                        uv: Box::new(nurbs),
+                    });
+                }
+            }
             return BSpline::new(degree, knots, ctrl)
                 .ok()
                 .map(|uv| PCurve::Spline { uv });

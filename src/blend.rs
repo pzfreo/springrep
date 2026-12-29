@@ -9512,6 +9512,13 @@ pub(crate) fn glue(a: &Brep, b: &Brep) -> Option<Brep> {
                                             if co.reversed { t.1 } else { t.0 },
                                         )
                                     }
+                                    PCurve::Rational { uv } => {
+                                        let t = src.edge(co.edge).range;
+                                        crate::topo::pcurve::nurbs_uv(
+                                            uv,
+                                            if co.reversed { t.1 } else { t.0 },
+                                        )
+                                    }
                                 };
                                 CoedgeSpec {
                                     edge,

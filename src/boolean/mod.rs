@@ -1055,7 +1055,7 @@ pub(crate) fn face_bbox(dom: &Domain) -> Aabb {
 fn coedge_uv_at(b: &Brep, c: CoedgeId, ts: &[f64]) -> Vec<Vec2> {
     match &b.coedge(c).pcurve {
         PCurve::Affine { origin, dir } => return ts.iter().map(|&t| *origin + *dir * t).collect(),
-        PCurve::Spline { .. } => return b.coedge_uvs(c, ts),
+        PCurve::Spline { .. } | PCurve::Rational { .. } => return b.coedge_uvs(c, ts),
         PCurve::Projected { .. } => {}
     }
     let s = &b.face(b.coedge_face(c)).surface;

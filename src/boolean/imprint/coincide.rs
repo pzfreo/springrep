@@ -158,6 +158,11 @@ impl<'a> Face<'a> {
                     add(Vec2::new(bb.min.x, bb.min.y));
                     add(Vec2::new(bb.max.x, bb.max.y));
                 }
+                UvMap::Rational(sp) => {
+                    let bb = sp.bbox(tr.t0.min(tr.t1), tr.t0.max(tr.t1));
+                    add(Vec2::new(bb.min.x, bb.min.y));
+                    add(Vec2::new(bb.max.x, bb.max.y));
+                }
                 UvMap::Projected => plain = false,
             }
         }

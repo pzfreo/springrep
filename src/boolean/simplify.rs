@@ -120,7 +120,10 @@ fn merge_once(b: &Brep) -> Option<Brep> {
     if b.coedge_ids().any(|c| {
         let co = b.coedge(c);
         (co.edge == first || co.edge == second)
-            && matches!(co.pcurve, crate::topo::PCurve::Spline { .. })
+            && matches!(
+                co.pcurve,
+                crate::topo::PCurve::Spline { .. } | crate::topo::PCurve::Rational { .. }
+            )
     }) {
         return None;
     }

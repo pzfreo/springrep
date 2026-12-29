@@ -2241,6 +2241,7 @@ fn file_track(
     let at = |t: f64| match pc {
         PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
         PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
+        PCurve::Rational { uv } => Some(crate::topo::pcurve::nurbs_uv(uv, t)),
         PCurve::Projected { .. } => None,
     };
     let start = at(ts[0])?;
@@ -2252,7 +2253,13 @@ fn file_track(
     let ((u0, u1), (v0, v1)) = n.domain();
     if let Some(f) = first {
         let q = start + d;
-        if (q.x - f.x).abs() > 1e-9 * (u1 - u0) || (q.y - f.y).abs() > 1e-9 * (v1 - v0) {
+        let uv_close =
+            (q.x - f.x).abs() <= 1e-9 * (u1 - u0) && (q.y - f.y).abs() <= 1e-9 * (v1 - v0);
+        let tol_close = within > tol::LINEAR && {
+            let pf = s.eval(f.x, f.y);
+            tol::within(s.eval(q.x, q.y).dist(pf), 2.0 * within, pf)
+        };
+        if !uv_close && !tol_close {
             return None;
         }
     }
@@ -3193,23 +3200,41 @@ fn built(
     let mut memo = heal::Held::default();
     let mut exact = || {
         let mut raw = file.clone();
-        heal::heal_remembering(ctx, &mut raw, &mut memo)
-            .and_then(|(ranges, healed)| assemble(ctx, &raw, &ranges, None).map(|b| (b, healed)))
+        let had_rational = raw
+            .edges
+            .iter()
+            .any(|e| matches!(&e.curve, Curve::Nurbs(n) if n.weights().is_some()));
+        heal::heal_remembering(ctx, &mut raw, &mut memo).and_then(|(ranges, healed)| {
+            let lost_rational = had_rational
+                && file.edges.iter().zip(&raw.edges).any(|(a, b)| {
+                    matches!(&a.curve, Curve::Nurbs(n) if n.weights().is_some())
+                        && !matches!(&b.curve, Curve::Nurbs(n) if n.weights().is_some())
+                });
+            let moved_nurbs =
+                file.faces.iter().zip(&raw.faces).any(|(a, b)| {
+                    matches!(&a.surface, Surface::Nurbs(_)) && a.surface != b.surface
+                });
+            assemble(ctx, &raw, &ranges, None).map(|b| (b, healed, lost_rational || moved_nurbs))
+        })
     };
     let within = uncertainty.filter(|&u| u > tol::LINEAR);
     // This kernel states an uncertainty above its own only for geometry it kept with local
     // tolerances, which a read of its file keeps too rather than healing within them; it heals
     // only if that fails.
     let kept = within.is_some() && ours;
-    // Healing that moves geometry further than the file says its geometry meets has changed the
-    // shape, not closed it: the file's geometry is kept instead where tolerances can hold it.
+    // Healing that moves geometry further than the file says its geometry meets—or that alters a
+    // B-spline surface or downgrades a rational curve when the file states an uncertainty—has
+    // changed the shape, not closed it: the file's geometry is kept instead where tolerances can
+    // hold it.
     let why = if kept {
         None
     } else {
         match exact() {
-            Ok((b, healed))
+            Ok((b, healed, altered_nurbs))
                 if !only_loose()
-                    && within.is_none_or(|w| healed.as_ref().is_none_or(|h| h.moved <= w)) =>
+                    && within.is_none_or(|w| {
+                        !altered_nurbs && healed.as_ref().is_none_or(|h| h.moved <= w)
+                    }) =>
             {
                 return Ok((b, names(), sources(), healed, turned));
             }
@@ -3238,7 +3263,7 @@ fn built(
     };
     ctx.poll()?;
     match why.unwrap_or_else(exact) {
-        Ok((b, healed)) if !only_loose() => Ok((b, names(), sources(), healed, turned)),
+        Ok((b, healed, _)) if !only_loose() => Ok((b, names(), sources(), healed, turned)),
         last => {
             let e = last.err().map_or_else(
                 || String::from("healed, which the test sets aside"),

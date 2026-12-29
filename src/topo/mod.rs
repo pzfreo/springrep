@@ -1024,6 +1024,7 @@ impl Brep {
         match &co.pcurve {
             PCurve::Affine { origin, dir } => ts.iter().map(|&t| *origin + *dir * t).collect(),
             PCurve::Spline { uv } => ts.iter().map(|&t| pcurve::spline_uv(uv, t)).collect(),
+            PCurve::Rational { uv } => ts.iter().map(|&t| pcurve::nurbs_uv(uv, t)).collect(),
             PCurve::Projected { seed } => {
                 let f = self.coedge_face(c);
                 let surface = &self.face(f).surface;
@@ -1297,6 +1298,7 @@ impl Brep {
         let uv = match &oc.pcurve {
             PCurve::Affine { origin, dir } => *origin + *dir * t,
             PCurve::Spline { uv } => pcurve::spline_uv(uv, t),
+            PCurve::Rational { uv } => pcurve::nurbs_uv(uv, t),
             PCurve::Projected { .. } => return None,
         };
         let surface = &self.face(self.coedge_face(c)).surface;
