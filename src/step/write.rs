@@ -1743,6 +1743,294 @@ impl Writer {
     }
 }
 
+/// Resolves sub-tolerance overlaps at zero-angle tangent cusps between two circular arcs on a
+/// planar face: when two nearly externally or internally tangent circles overlap by rounding noise
+/// so their arcs cross just past the shared vertex, moving the vertex to the diverging
+/// circle-circle intersection removes the interior crossing while keeping every incident surface
+/// and curve within tolerance. Returns `None` when no cusp requires adjustment.
+fn resolve_tangent_circle_cusps(b: &Brep) -> Option<Brep> {
+    let mut shifts: HashMap<VertexId, Point3> = HashMap::default();
+    let mut v_edges: HashMap<VertexId, Vec<EdgeId>> = HashMap::default();
+    for e in b.edge_ids() {
+        let ed = b.edge(e);
+        v_edges.entry(ed.start).or_default().push(e);
+        if ed.end != ed.start {
+            v_edges.entry(ed.end).or_default().push(e);
+        }
+    }
+    let circle_param_near = |c: &crate::geom::Circle, p: Point3, hint: f64| {
+        let d = p - c.frame.origin;
+        let raw = d.dot(c.frame.y).atan2(d.dot(c.frame.x));
+        raw + TAU * ((hint - raw) / TAU).round()
+    };
+    for f in b.face_ids() {
+        let Surface::Plane(pl) = &b.face(f).surface else {
+            continue;
+        };
+        let proj = |p: Point3| {
+            let d = p - pl.frame.origin;
+            Vec2::new(d.dot(pl.frame.x), d.dot(pl.frame.y))
+        };
+        for &lp in &b.face(f).loops {
+            let cs = &b.lp(lp).coedges;
+            let n = cs.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let ca = cs[i];
+                let cb = cs[(i + 1) % n];
+                let ea = b.coedge(ca).edge;
+                let eb = b.coedge(cb).edge;
+                if ea == eb {
+                    continue;
+                }
+                let v = b.coedge_end(ca);
+                if v != b.coedge_start(cb) || shifts.contains_key(&v) {
+                    continue;
+                }
+                let (Some(Curve::Circle(circ_a)), Some(Curve::Circle(circ_b))) =
+                    (&b.edge(ea).curve, &b.edge(eb).curve)
+                else {
+                    continue;
+                };
+                if circ_a.frame.z.cross(pl.frame.z).norm() > 1e-4
+                    || circ_b.frame.z.cross(pl.frame.z).norm() > 1e-4
+                {
+                    continue;
+                }
+                let p_a = proj(circ_a.frame.origin);
+                let p_b = proj(circ_b.frame.origin);
+                let v2 = proj(b.vertex(v).point);
+                let d = p_a.dist(p_b);
+                if d <= 1e-6 {
+                    continue;
+                }
+                let (ra, rb) = (circ_a.radius, circ_b.radius);
+                let ext_overlap = d < ra + rb && (ra + rb) - d <= 1e-4;
+                let int_overlap = d > (ra - rb).abs() && d - (ra - rb).abs() <= 1e-4;
+                if !ext_overlap && !int_overlap {
+                    continue;
+                }
+                let a_dist = (ra * ra - rb * rb + d * d) / (2.0 * d);
+                let h = ((ra + a_dist) * (ra - a_dist)).max(0.0).sqrt();
+                if h <= 1e-9 || 2.0 * h > 5e-3 {
+                    continue;
+                }
+                let u = (p_b - p_a) * (1.0 / d);
+                let perp = Vec2::new(-u.y, u.x);
+                let mid = p_a + u * a_dist;
+                let q1 = mid + perp * h;
+                let q2 = mid - perp * h;
+                let away = |e_id: EdgeId, leave_from_start: bool| -> Option<Vec2> {
+                    let ed = b.edge(e_id);
+                    let curve = ed.curve.as_ref()?;
+                    let (t0, t1) = ed.range;
+                    let dt = (t1 - t0) * 1e-3;
+                    let (ta, tb) = if leave_from_start {
+                        (t0, t0 + dt)
+                    } else {
+                        (t1, t1 - dt)
+                    };
+                    let dv = proj(curve.eval(tb)) - proj(curve.eval(ta));
+                    let len = dv.norm();
+                    (len > 1e-12).then_some(dv * (1.0 / len))
+                };
+                let Some(ta_dir) = away(ea, b.coedge(ca).reversed) else {
+                    continue;
+                };
+                let Some(tb_dir) = away(eb, !b.coedge(cb).reversed) else {
+                    continue;
+                };
+                if ta_dir.dot(tb_dir) <= 0.999 {
+                    continue;
+                }
+                let dir_sum = ta_dir + tb_dir;
+                let dir = dir_sum * (1.0 / dir_sum.norm());
+                let s1 = (q1 - v2).dot(dir);
+                let s2 = (q2 - v2).dot(dir);
+                let (q_best, s_best) = if s1 >= s2 { (q1, s1) } else { (q2, s2) };
+                if s_best <= tol::LINEAR || q_best.dist(v2) > 5e-3 {
+                    continue;
+                }
+                let p_new = pl.frame.origin + pl.frame.x * q_best.x + pl.frame.y * q_best.y;
+                // Only accept the move if `p_new` stays within tolerance on every incident face
+                // and no incident edge is degenerate; curves that no longer pass through `p_new`
+                // are verified and refitted below.
+                let ok = v_edges.get(&v).is_some_and(|es| {
+                    es.iter().all(|&e_id| {
+                        let ed = b.edge(e_id);
+                        if ed.curve.is_none() {
+                            return false;
+                        }
+                        b.edge_uses(e_id).iter().all(|&co| {
+                            let s = &b.face(b.coedge_face(co)).surface;
+                            let uv = s.project(p_new);
+                            s.eval(uv.x, uv.y).dist(p_new) <= tol::LINEAR
+                        })
+                    })
+                });
+                if ok {
+                    shifts.insert(v, p_new);
+                }
+            }
+        }
+    }
+    if shifts.is_empty() {
+        return None;
+    }
+    // Refit helper for an edge whose endpoint(s) moved while staying on every incident face:
+    // keeps exact circles/curves when endpoints still lie on them, re-fits lines through their
+    // endpoints, and otherwise interpolates a smooth B-spline through the nudged curve verified
+    // within `tol::LINEAR` on every incident face.
+    let refit_edge =
+        |e_id: EdgeId, ps: Point3, pe: Point3, ds: Vec3, de: Vec3| -> Option<(Curve, (f64, f64))> {
+            let ed = b.edge(e_id);
+            let curve = ed.curve.as_ref()?;
+            let faces: Vec<&Surface> = b
+                .edge_uses(e_id)
+                .iter()
+                .map(|&co| &b.face(b.coedge_face(co)).surface)
+                .collect();
+            let fits_faces = |c: &Curve, (a, z): (f64, f64)| -> bool {
+                const CHECK_N: usize = 16;
+                (0..=CHECK_N).all(|k| {
+                    let t = a + (z - a) * (k as f64 / CHECK_N as f64);
+                    let p = c.eval(t);
+                    faces.iter().all(|s| {
+                        let uv = s.project(p);
+                        s.eval(uv.x, uv.y).dist(p) <= tol::LINEAR
+                    })
+                })
+            };
+            match curve {
+                Curve::Line(_) => {
+                    let (line, len) = crate::geom::Line::through(ps, pe)?;
+                    let c = Curve::Line(line);
+                    fits_faces(&c, (0.0, len)).then_some((c, (0.0, len)))
+                }
+                Curve::Circle(c) => {
+                    let t0 = if ds.norm() > 0.0 {
+                        circle_param_near(c, ps, ed.range.0)
+                    } else {
+                        ed.range.0
+                    };
+                    let t1 = if de.norm() > 0.0 {
+                        circle_param_near(c, pe, ed.range.1)
+                    } else {
+                        ed.range.1
+                    };
+                    if t0 < t1 - 1e-12
+                        && curve.eval(t0).dist(ps) <= tol::LINEAR
+                        && curve.eval(t1).dist(pe) <= tol::LINEAR
+                    {
+                        return Some((Curve::Circle(c.clone()), (t0, t1)));
+                    }
+                    const FIT_N: usize = 24;
+                    let (a, z) = ed.range;
+                    let mut pts = Vec::with_capacity(FIT_N + 1);
+                    for k in 0..=FIT_N {
+                        let frac = k as f64 / FIT_N as f64;
+                        let q = if k == 0 {
+                            ps
+                        } else if k == FIT_N {
+                            pe
+                        } else {
+                            let base =
+                                curve.eval(a + (z - a) * frac) + ds * (1.0 - frac) + de * frac;
+                            let base_fits = faces.iter().all(|s| {
+                                let uv = s.project(base);
+                                s.eval(uv.x, uv.y).dist(base) <= tol::LINEAR
+                            });
+                            if !base_fits && faces.len() == 2 {
+                                crate::geom::refine_onto_both(faces[0], faces[1], base)
+                                    .unwrap_or(base)
+                            } else {
+                                base
+                            }
+                        };
+                        pts.push(q);
+                    }
+                    let sp = BSpline::interpolate(&pts).ok()?;
+                    let dom = sp.domain();
+                    let c = Curve::BSpline(sp);
+                    fits_faces(&c, dom).then_some((c, dom))
+                }
+                _ => {
+                    let t0 = if ds.norm() > 0.0 {
+                        curve.project(ps, ed.range.0, ed.range.1)
+                    } else {
+                        ed.range.0
+                    };
+                    let t1 = if de.norm() > 0.0 {
+                        curve.project(pe, ed.range.0, ed.range.1)
+                    } else {
+                        ed.range.1
+                    };
+                    if t0 < t1 - 1e-12
+                        && curve.eval(t0).dist(ps) <= tol::LINEAR
+                        && curve.eval(t1).dist(pe) <= tol::LINEAR
+                    {
+                        Some((curve.clone(), (t0, t1)))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+    // Drop any shift whose incident edges cannot all be kept or refitted within tolerance.
+    loop {
+        let mut drop = Vec::new();
+        for &v in shifts.keys() {
+            let Some(es) = v_edges.get(&v) else {
+                continue;
+            };
+            for &e_id in es {
+                let ed = b.edge(e_id);
+                let old_ps = b.vertex(ed.start).point;
+                let old_pe = b.vertex(ed.end).point;
+                let ps = shifts.get(&ed.start).copied().unwrap_or(old_ps);
+                let pe = shifts.get(&ed.end).copied().unwrap_or(old_pe);
+                if refit_edge(e_id, ps, pe, ps - old_ps, pe - old_pe).is_none() {
+                    drop.push(v);
+                    break;
+                }
+            }
+        }
+        if drop.is_empty() {
+            break;
+        }
+        for v in drop {
+            shifts.remove(&v);
+        }
+    }
+    if shifts.is_empty() {
+        return None;
+    }
+    let mut out = b.clone();
+    for (&v, &p_new) in &shifts {
+        out.move_vertex(v, p_new);
+    }
+    let affected: Vec<EdgeId> = out
+        .edge_ids()
+        .filter(|&e| {
+            let ed = out.edge(e);
+            shifts.contains_key(&ed.start) || shifts.contains_key(&ed.end)
+        })
+        .collect();
+    for e in affected {
+        let ed = b.edge(e);
+        let old_ps = b.vertex(ed.start).point;
+        let old_pe = b.vertex(ed.end).point;
+        let ps = shifts.get(&ed.start).copied().unwrap_or(old_ps);
+        let pe = shifts.get(&ed.end).copied().unwrap_or(old_pe);
+        if let Some((curve, range)) = refit_edge(e, ps, pe, ps - old_ps, pe - old_pe) {
+            out.recurve_edge(e, curve, range);
+        }
+    }
+    Some(out)
+}
+
 /// The fans of faces round vertex `v`, an open one whole. Round a vertex on a sheet's boundary a
 /// fan is open, and `fans_at_vertices` finds it in pieces where its walk starts past the first
 /// corner: a piece is joined to the one that starts where its last corner leads.
@@ -2404,6 +2692,8 @@ impl Writer {
             Some((pieces, of)) => (pieces, Some(of)),
             None => (b, None),
         };
+        let cusp_fixed = resolve_tangent_circle_cusps(b);
+        let b = cusp_fixed.as_ref().unwrap_or(b);
         // Ids are one arena's: another part's vertices, edges and faces are other things.
         self.vertices.clear();
         self.edges.clear();
@@ -2939,5 +3229,82 @@ mod tests {
             let gap = turned_gap(&n, start);
             assert!(gap < 1e-12, "{start:?}: {gap}");
         }
+    }
+
+    #[test]
+    fn a_planar_tangent_circle_cusp_moves_its_vertex_to_the_diverging_crossing() {
+        use crate::geom::{Circle, Line};
+        use crate::topo::CoedgeSpec;
+
+        // Two externally tangent circles on z = 0 (radii 10 and 5) whose centres sit 5e-10 mm
+        // closer than 15 mm, so they cross at two points y = ±h away from their nominal vertex
+        // (10, 0, 0). Both arcs leave the cusp toward +Y, forming a zero-angle cusp.
+        let r1 = 10.0_f64;
+        let r2 = 5.0_f64;
+        let d = r1 + r2 - 5e-10;
+        let a_dist = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+        let h = ((r1 + a_dist) * (r1 - a_dist)).sqrt();
+
+        let c1 = Curve::Circle(Circle {
+            frame: Frame::WORLD,
+            radius: r1,
+        });
+        let c2 = Curve::Circle(Circle {
+            frame: Frame::new(Point3::new(d, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+            radius: r2,
+        });
+        let mut b = Brep::new();
+        let v_cusp = b.add_vertex(Point3::new(r1, 0.0, 0.0));
+        let v_a = b.add_vertex(c1.eval(0.5));
+        let v_b = b.add_vertex(c2.eval(PI - 0.5));
+        let e1 = b.add_edge(c1, (0.0, 0.5), v_cusp, v_a);
+        let (l_close, l_len) = Line::through(b.vertex(v_a).point, b.vertex(v_b).point).unwrap();
+        let e_close = b.add_edge(Curve::Line(l_close), (0.0, l_len), v_a, v_b);
+        let e2 = b.add_edge(c2, (PI - 0.5, PI), v_b, v_cusp);
+        let face = b.add_face(
+            Surface::Plane(Plane {
+                frame: Frame::WORLD,
+            }),
+            false,
+            [],
+        );
+        let proj_pc = |e: EdgeId, rev: bool, b: &Brep| {
+            let ed = b.edge(e);
+            let p = if rev {
+                b.vertex(ed.end).point
+            } else {
+                b.vertex(ed.start).point
+            };
+            PCurve::Projected {
+                seed: Vec2::new(p.x, p.y),
+            }
+        };
+        let specs = vec![
+            CoedgeSpec {
+                edge: e2,
+                reversed: false,
+                pcurve: proj_pc(e2, false, &b),
+            },
+            CoedgeSpec {
+                edge: e1,
+                reversed: false,
+                pcurve: proj_pc(e1, false, &b),
+            },
+            CoedgeSpec {
+                edge: e_close,
+                reversed: false,
+                pcurve: proj_pc(e_close, false, &b),
+            },
+        ];
+        b.add_loop(face, specs);
+        b.index_uses();
+
+        let fixed = resolve_tangent_circle_cusps(&b).expect("overlapping cusp should resolve");
+        let p = fixed.vertex(v_cusp).point;
+        assert!((p.x - a_dist).abs() < 1e-12, "x={}", p.x);
+        assert!((p.y - h).abs() < 1e-10, "y={} expected h={h}", p.y);
+        assert!(p.z.abs() < 1e-12, "z={}", p.z);
+        assert!((p.dist(Point3::ZERO) - r1).abs() < 1e-12);
+        assert!((p.dist(Point3::new(d, 0.0, 0.0)) - r2).abs() < 1e-12);
     }
 }

@@ -207,6 +207,20 @@ impl Brep {
         VertexId::at(self.vertices.len() - 1)
     }
 
+    /// Moves vertex `id` to `point`, clearing memos for faces that reference it.
+    pub(crate) fn move_vertex(&mut self, id: VertexId, point: Point3) {
+        self.changed();
+        self.vertices[id.index()].point = point;
+        for (ei, edge) in self.edges.iter().enumerate() {
+            if edge.start == id || edge.end == id {
+                for &c in &self.uses[ei] {
+                    let f = self.loops[self.coedges[c.index()].lp.index()].face;
+                    self.memos.0[f.index()] = Arc::default();
+                }
+            }
+        }
+    }
+
     pub(crate) fn add_edge(
         &mut self,
         curve: Curve,

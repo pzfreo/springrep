@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+STEP export now splits planar faces where two circular edges meet tangentially
+at a shared vertex (such as a boss or bore tangent to a circular rim) along a
+clean plane/cylinder split rather than emitting a cusp wire that downstream
+STEP readers reject as self-tangent.
+
 A tolerant STEP read now fits a midway curve, or drops an individual loose
 pcurve, when an edge's curve or pcurve stays within the file's stated
 uncertainty yet misses too far for a short neighbour edge ending at one of
