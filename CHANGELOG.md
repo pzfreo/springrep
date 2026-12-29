@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+STEP export now merges non-radial vertex fans that share a face across
+different loops (such as an inner loop tangent to an outer loop) or across a
+face seam edge into one `VERTEX_POINT`, while keeping pinched corners on a
+single non-seam loop separate so exported wires remain simple.
+
 A tolerant STEP read now fits a midway curve, or drops an individual loose
 pcurve, when an edge's curve or pcurve stays within the file's stated
 uncertainty yet misses too far for a short neighbour edge ending at one of
