@@ -196,7 +196,18 @@ fn without_split(mut raw: Raw, splits: &HashMap<usize, [usize; 2]>) -> Raw {
 /// none of it or all of it, and the edge is read as all of it.
 pub(super) fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
     let (d0, d1) = c.domain();
-    let closes = d0.is_finite() && d1.is_finite() && c.eval(d0).dist(c.eval(d1)) <= tol::LINEAR;
+    let closes = d0.is_finite() && d1.is_finite() && {
+        let p0 = c.eval(d0);
+        let p1 = c.eval(d1);
+        if p0.dist(p1) <= tol::LINEAR {
+            true
+        } else {
+            let end_gap = p0.dist(a).max(p1.dist(b)).min(p0.dist(b).max(p1.dist(a)));
+            let full_at = |k: usize| c.eval(d0 + (d1 - d0) * k as f64 / 16.0);
+            let full_len: f64 = (0..16).map(|k| full_at(k).dist(full_at(k + 1))).sum();
+            full_len > tol::LINEAR && p0.dist(p1) <= 0.25 * full_len && end_gap <= 0.25 * full_len
+        }
+    };
     if c.period().is_some() || closes {
         return false;
     }

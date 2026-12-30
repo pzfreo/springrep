@@ -1771,7 +1771,6 @@ fn pcurve_gaps(
     let mut dropped = Vec::new();
     for (idx, (id, pc)) in given.iter().enumerate() {
         let mut pc_worst: Option<f64> = None;
-        let mut over_stated = false;
         for &f in faces {
             let face = &raw.faces[f];
             if raw.surface_ids.get(&face.id) != Some(id) {
@@ -1808,13 +1807,9 @@ fn pcurve_gaps(
             }
             if gap <= stated {
                 pc_worst = Some(pc_worst.map_or(gap, |w| w.max(gap)));
-            } else {
-                over_stated = true;
             }
         }
-        if over_stated {
-            dropped.push(idx);
-        } else if let Some(gap) = pc_worst {
+        if let Some(gap) = pc_worst {
             if too_wide(gap) {
                 dropped.push(idx);
             } else {
@@ -3641,14 +3636,16 @@ pub(super) fn tolerate(
             }
             let edge = &raw.edges[e];
             let t = widened(gap);
-            if stated.is_none()
-                && !already_replaced
+            if !already_replaced
                 && !replaced_now
                 && let Some(given) = raw.pcurves.get(&edge.id)
             {
                 let mut ts = sample_params(&edge.curve, r, 8);
                 ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
                 for (idx, (id, pc)) in given.iter().enumerate() {
+                    if dropped_pcurves.contains(&(e, idx)) {
+                        continue;
+                    }
                     let fails = faces.iter().any(|&f| {
                         let face = &raw.faces[f];
                         matches!(face.surface, Surface::Nurbs(_))

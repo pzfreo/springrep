@@ -540,8 +540,38 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         }
         return form;
     }
-    let kept = |mut form: FaceForm| {
+    let face_tolerant = face.loops.iter().any(|&lp| {
+        b.lp(lp).coedges.iter().any(|&c| {
+            let e = b.coedge(c).edge;
+            let ed = b.edge(e);
+            b.edge_tolerance(e) > tol::LINEAR
+                || b.vertex_tolerance(ed.start) > tol::LINEAR
+                || b.vertex_tolerance(ed.end) > tol::LINEAR
+        })
+    });
+    let kept = |mut form: FaceForm,
+                loops: &[(Vec<CoedgeId>, [f64; 2], [f64; 2])],
+                shift: &HashMap<CoedgeId, [f64; 2]>,
+                mut fitted: HashMap<CoedgeId, Curve2>| {
         form.kept = true;
+        if face_tolerant && !loops.is_empty() {
+            for (cs, lo, _) in loops {
+                let mut by = [0.0; 2];
+                for i in 0..2 {
+                    if let Some((a, b)) = dom[i] {
+                        let period = b - a;
+                        by[i] = -((lo[i] - a) / period).floor() * period;
+                    }
+                }
+                for c in cs {
+                    let own = Vec2::new(shift[c][0] + by[0], shift[c][1] + by[1]);
+                    form.shift.insert(*c, own);
+                    if let Some(c2) = fitted.remove(c) {
+                        form.pcurves.insert(*c, Some(c2.shifted(own)));
+                    }
+                }
+            }
+        }
         form
     };
     let of = |v: Vec2| [v.x, v.y];
@@ -596,7 +626,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         if let (Some(a), Some(z)) = (first, prev)
             && whole([z[0] - a[0], z[1] - a[1]]) != [0.0; 2]
         {
-            return kept(form);
+            return kept(form, &loops, &shift, fitted);
         }
         loops.push((cs, lo, hi));
     }
@@ -615,7 +645,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         let slack = 1e-9 * period;
         let span = hi0[i] - lo0[i];
         if span > period + slack {
-            return kept(form);
+            return kept(form, &loops, &shift, fitted);
         }
         let moved = -((lo0[i] - a) / period).floor() * period;
         place[0][i] = moved;
@@ -646,7 +676,7 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         _ => None,
     };
     if start != [None, None] && rebased.is_none() {
-        return kept(form);
+        return kept(form, &loops, &shift, fitted);
     }
     form.surface = rebased;
     form.ended = (written[0], written[1]);
