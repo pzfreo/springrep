@@ -500,7 +500,9 @@ impl<'a> Splice<'a> {
                 {
                     found = Some(co.pcurve.clone());
                 }
-                (Some(c), PCurve::Spline { .. }) if c == curve && old.range == rec.range => {
+                (Some(c), PCurve::Spline { .. } | PCurve::Rational { .. })
+                    if c == curve && old.range == rec.range =>
+                {
                     found = Some(co.pcurve.clone());
                 }
                 (Some(Curve::Line(lo)), PCurve::Affine { origin, dir }) => {
@@ -539,7 +541,7 @@ impl<'a> Splice<'a> {
                 }
                 Some(uv)
             }
-            PCurve::Spline { .. } => None,
+            PCurve::Spline { .. } | PCurve::Rational { .. } => None,
         };
         Some(pcurve)
     }

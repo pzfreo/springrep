@@ -1023,6 +1023,7 @@ impl Brep {
         match &co.pcurve {
             PCurve::Affine { origin, dir } => ts.iter().map(|&t| *origin + *dir * t).collect(),
             PCurve::Spline { uv } => ts.iter().map(|&t| pcurve::spline_uv(uv, t)).collect(),
+            PCurve::Rational { uv } => ts.iter().map(|&t| pcurve::nurbs_uv(uv, t)).collect(),
             PCurve::Projected { seed } => self.projected_coedge_uvs_along(c, *seed, ts, flat),
         }
     }
@@ -1215,8 +1216,10 @@ impl Brep {
         let co = self.coedge(c);
         let surface = &self.face(self.coedge_face(c)).surface;
         let curve = self.edge(co.edge).curve.as_ref()?;
-        if !matches!(co.pcurve, PCurve::Projected { .. } | PCurve::Spline { .. })
-            || surface.u_period().is_some()
+        if !matches!(
+            co.pcurve,
+            PCurve::Projected { .. } | PCurve::Spline { .. } | PCurve::Rational { .. }
+        ) || surface.u_period().is_some()
             || surface.v_period().is_some()
             || !pcurve::off_fold(surface, start)
         {
@@ -1305,6 +1308,7 @@ impl Brep {
         let uv = match &oc.pcurve {
             PCurve::Affine { origin, dir } => *origin + *dir * t,
             PCurve::Spline { uv } => pcurve::spline_uv(uv, t),
+            PCurve::Rational { uv } => pcurve::nurbs_uv(uv, t),
             PCurve::Projected { .. } => return None,
         };
         let surface = &self.face(self.coedge_face(c)).surface;

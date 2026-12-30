@@ -1056,7 +1056,7 @@ pub(crate) fn face_bbox(dom: &Domain) -> Aabb {
 fn coedge_uv_at(b: &Brep, c: CoedgeId, ts: &[f64]) -> Vec<Vec2> {
     match &b.coedge(c).pcurve {
         PCurve::Affine { origin, dir } => return ts.iter().map(|&t| *origin + *dir * t).collect(),
-        PCurve::Spline { .. } => return b.coedge_uvs(c, ts),
+        PCurve::Spline { .. } | PCurve::Rational { .. } => return b.coedge_uvs(c, ts),
         PCurve::Projected { .. } => {}
     }
     let s = &b.face(b.coedge_face(c)).surface;
@@ -3565,8 +3565,14 @@ impl<'a> Work<'a> {
             for &lp in &b.face(f.id).loops {
                 for &c in &b.lp(lp).coedges {
                     let co = b.coedge(c);
-                    let crate::topo::PCurve::Spline { uv } = &co.pcurve else {
-                        continue;
+                    enum SplineUv<'a> {
+                        Spline(&'a crate::geom::BSpline),
+                        Rational(&'a crate::geom::NurbsCurve),
+                    }
+                    let uv = match &co.pcurve {
+                        crate::topo::PCurve::Spline { uv } => SplineUv::Spline(uv),
+                        crate::topo::PCurve::Rational { uv } => SplineUv::Rational(uv),
+                        _ => continue,
                     };
                     let bi = self.edge_base[f.side][co.edge.index()];
                     for &i in &self.base_pieces[bi] {
@@ -3595,7 +3601,10 @@ impl<'a> Work<'a> {
                         }
                         let (a, z) = self.pieces[i].range;
                         let outside = |t| {
-                            let q = uv.eval(t);
+                            let q = match uv {
+                                SplineUv::Spline(u) => u.eval(t),
+                                SplineUv::Rational(u) => u.eval(t),
+                            };
                             let x = if s.u_period().is_some() {
                                 q.x
                             } else {
@@ -3609,10 +3618,14 @@ impl<'a> Work<'a> {
                             (x != q.x || y != q.y)
                                 && s.eval(q.x, q.y).dist(s.eval(x, y)) > self.bases[bi].tol
                         };
+                        let extremes = |axis| match uv {
+                            SplineUv::Spline(u) => u.extremes(axis, a, z),
+                            SplineUv::Rational(u) => u.extremes(axis, a, z),
+                        };
                         if (outside(a)
                             || outside(z)
-                            || uv.extremes(Vec3::X, a, z).into_iter().any(outside)
-                            || uv.extremes(Vec3::Y, a, z).into_iter().any(outside))
+                            || extremes(Vec3::X).into_iter().any(outside)
+                            || extremes(Vec3::Y).into_iter().any(outside))
                             && kept.iter().any(|face| {
                                 face.side == Some(f.side)
                                     && face.loops.iter().flatten().any(|t| t.piece == ci)

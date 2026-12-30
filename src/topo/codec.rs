@@ -63,6 +63,10 @@ impl Codec for PCurve {
                 2u8.put(w);
                 uv.put(w);
             }
+            PCurve::Rational { uv } => {
+                3u8.put(w);
+                uv.as_ref().put(w);
+            }
         }
     }
     fn get(r: &mut Reader) -> Option<PCurve> {
@@ -75,6 +79,9 @@ impl Codec for PCurve {
                 seed: Codec::get(r)?,
             },
             2 => PCurve::Spline { uv: Codec::get(r)? },
+            3 => PCurve::Rational {
+                uv: Box::new(Codec::get(r)?),
+            },
             _ => return None,
         })
     }
@@ -419,6 +426,7 @@ fn curve_points(c: &Curve) -> usize {
 fn pcurve_points(p: &PCurve) -> usize {
     match p {
         PCurve::Spline { uv } => uv.control_points().len(),
+        PCurve::Rational { uv } => uv.control_points().len(),
         _ => 0,
     }
 }

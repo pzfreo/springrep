@@ -208,7 +208,7 @@ impl Brep {
                 let g = self.coedge_face(c);
                 match &self.coedge(c).pcurve {
                     PCurve::Affine { .. } => {}
-                    PCurve::Spline { .. } => return None,
+                    PCurve::Spline { .. } | PCurve::Rational { .. } => return None,
                     PCurve::Projected { seed } if ends.contains(&start) => {
                         // The image of the end's new place nearest the old seed.
                         let s = &self.face(g).surface;
