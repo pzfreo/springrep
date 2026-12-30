@@ -194,7 +194,7 @@ fn without_split(mut raw: Raw, splits: &HashMap<usize, [usize; 2]>) -> Raw {
 /// Whether the stretch of `c` between the points nearest `a` and `b` is no longer than
 /// [`tol::LINEAR`], where `c` does not close: on a closed curve two coincident ends bound either
 /// none of it or all of it, and the edge is read as all of it.
-fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
+pub(super) fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
     let (d0, d1) = c.domain();
     let closes = d0.is_finite() && d1.is_finite() && c.eval(d0).dist(c.eval(d1)) <= tol::LINEAR;
     if c.period().is_some() || closes {
@@ -207,7 +207,7 @@ fn no_length(c: &Curve, a: Point3, b: Point3) -> bool {
 
 /// `raw` without the edges `null` marks, and their uses. An edge is kept where it is all of a
 /// loop, which would be left with nothing to bound.
-fn without_null(mut raw: Raw, null: &[bool]) -> Raw {
+pub(super) fn without_null(mut raw: Raw, null: &[bool]) -> Raw {
     let mut null = null.to_vec();
     for f in &raw.faces {
         for (_, uses) in &f.bounds {
@@ -1311,6 +1311,11 @@ impl<'g, 'a> Reader<'g, 'a> {
     /// edge is split at the parameter nearest the pole, so one that passes through the same pole
     /// twice is split at one of the two only.
     fn split_at_poles(&mut self, surface: &Surface, bounds: &mut [(bool, Vec<Use>)]) {
+        let near = self
+            .geo
+            .uncertainty()
+            .unwrap_or(tol::LINEAR)
+            .clamp(tol::LINEAR, 1e-4);
         for pole in poles(surface) {
             loop {
                 let mut found = None;
@@ -1318,7 +1323,13 @@ impl<'g, 'a> Reader<'g, 'a> {
                     for u in uses {
                         let e = &self.raw.edges[u.edge];
                         let (ps, pe) = (self.raw.points[e.start], self.raw.points[e.end]);
-                        if ps.dist(pole) <= tol::LINEAR || pe.dist(pole) <= tol::LINEAR {
+                        let chord = ps.dist(pe);
+                        let end_tol = if chord > 0.0 {
+                            near.min(0.1 * chord).max(tol::LINEAR)
+                        } else {
+                            tol::LINEAR
+                        };
+                        if ps.dist(pole) <= end_tol || pe.dist(pole) <= end_tol {
                             continue;
                         }
                         let Some((t0, t1)) = edge_range(&e.curve, ps, pe, e.start == e.end) else {
@@ -2097,7 +2108,7 @@ fn coincides_with_twin(uses: &[Use], acc: &[Track], k: usize, uvs: &[Vec2]) -> b
 /// through a cone's apex passes from one nappe to the other, and the reader keeps a cone face on
 /// one; loops through the pole of a surface of revolution, a spindle torus or a spline are not yet
 /// tracked there.
-fn poles(s: &Surface) -> Vec<Point3> {
+pub(super) fn poles(s: &Surface) -> Vec<Point3> {
     match s {
         Surface::Sphere(sp) => {
             let (o, z) = (sp.frame.origin, sp.frame.z);
@@ -3663,10 +3674,47 @@ fn assemble(
     // What the check finds but for each solid's sense is found the same whichever way its shells
     // face, and refuses a solid before the volume integral below, which on a broken one may take
     // long and mean nothing.
-    let issues = check::check_oriented(&b);
+    let mut raw_owned: Option<Raw> = None;
+    let mut issues = check::check_oriented(&b);
+    // On tolerant imports where every edge orientation agrees across the shell and the only
+    // issue is a single-loop face whose STEP `same_sense` flag disagrees with its outer loop
+    // orientation, flip that face's `reversed` flag and re-verify the full solid.
+    if !issues.is_empty() && tolerated.is_some() {
+        let flipped: Option<Vec<usize>> = issues
+            .iter()
+            .map(|i| {
+                let s = i.to_string();
+                let rest = s
+                    .strip_prefix("face ")?
+                    .strip_suffix(" loop 0 runs the wrong way")?;
+                let fi: usize = rest.parse().ok()?;
+                (fi < raw.faces.len() && raw.faces[fi].bounds.len() == 1).then_some(fi)
+            })
+            .collect();
+        if let Some(fis) = flipped
+            && !fis.is_empty()
+        {
+            let mut fixed = raw.clone();
+            for fi in fis {
+                fixed.faces[fi].reversed = !fixed.faces[fi].reversed;
+            }
+            if let Ok(mut b2) = build(&fixed, ranges, tolerated) {
+                if let Some(stated) = fixed.stated {
+                    hold_images(&mut b2, stated);
+                }
+                let issues2 = check::check_oriented(&b2);
+                if issues2.is_empty() {
+                    b = b2;
+                    issues = issues2;
+                    raw_owned = Some(fixed);
+                }
+            }
+        }
+    }
     if !issues.is_empty() {
         return Err(refused(issues));
     }
+    let raw = raw_owned.as_ref().unwrap_or(raw);
     // Some systems write a void's faces facing into it and turn its shell as well, which reads
     // inside out: a shell is the way the volume it encloses says, outer positive, void negative.
     let turned = check::turned_shells(ctx, &b)?;

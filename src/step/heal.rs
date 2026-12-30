@@ -2342,14 +2342,1147 @@ fn recompute_vertices(raw: &Raw, ranges: &[(f64, f64)], edges: &[f64]) -> (Vec<f
     (vertices, shortest)
 }
 
+/// The larger of two healing movements, keeping the surface move of both.
+fn farther_move(a: Option<Healed>, b: Option<Healed>) -> Option<Healed> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(x), Some(y)) => {
+            let surfaces = x.surfaces.max(y.surfaces);
+            let mut best = if y.moved > x.moved { y } else { x };
+            best.surfaces = surfaces;
+            Some(best)
+        }
+    }
+}
+
+/// Collapses non-closed short edge `e` of `raw` whose ends cannot be told apart at its tolerance
+/// (both within `max_len`), merging its two vertices at their midpoint and removing `e` (and any
+/// edge made zero-length by the merge) from every loop. Returns `None` where collapsing `e` would
+/// empty a face loop or close an unbounded curve.
+fn try_collapse_short_edge(
+    raw: &mut Raw,
+    e: usize,
+    max_len: f64,
+    pre_replaced: &mut Vec<usize>,
+) -> Option<Healed> {
+    let edge = &raw.edges[e];
+    let (u, w) = (edge.start, edge.end);
+    if u == w {
+        return None;
+    }
+    let (pu, pw) = (raw.points[u], raw.points[w]);
+    let chord = pu.dist(pw);
+    if chord > max_len {
+        return None;
+    }
+    // Check that no face loop degenerates to empty or to a single unbounded closed curve.
+    for face in &raw.faces {
+        for (_, uses) in &face.bounds {
+            if !uses.iter().any(|u| u.edge == e) {
+                continue;
+            }
+            let mut remaining = uses.iter().filter(|u| u.edge != e);
+            let first = remaining.next()?;
+            if remaining.next().is_none() {
+                let c = &raw.edges[first.edge].curve;
+                let (d0, d1) = c.domain();
+                if c.period().is_none() && !(d0.is_finite() && d1.is_finite()) {
+                    return None;
+                }
+            }
+        }
+    }
+    let edge_id = edge.id;
+    let mid = pu + (pw - pu) * 0.5;
+    let (keep, drop) = (u.min(w), u.max(w));
+    raw.points[keep] = mid;
+    if raw.vertex_sources.len() == raw.points.len() {
+        let extra = std::mem::take(&mut raw.vertex_sources[drop]);
+        raw.vertex_sources[keep].extend(extra);
+    }
+    let vmap = |v: usize| {
+        if v == drop {
+            keep
+        } else if v > drop {
+            v - 1
+        } else {
+            v
+        }
+    };
+    raw.points.remove(drop);
+    raw.vertex_ids.remove(drop);
+    if !raw.vertex_sources.is_empty() {
+        raw.vertex_sources.remove(drop);
+    }
+    let old_held = std::mem::take(&mut raw.held);
+    for (v, tol_v) in old_held {
+        let nv = vmap(v);
+        raw.held
+            .entry(nv)
+            .and_modify(|x| *x = x.max(tol_v))
+            .or_insert(tol_v);
+    }
+    for ed in &mut raw.edges {
+        ed.start = vmap(ed.start);
+        ed.end = vmap(ed.end);
+    }
+    for face in &mut raw.faces {
+        for pt in &mut face.points {
+            *pt = vmap(*pt);
+        }
+    }
+    let mut null = vec![false; raw.edges.len()];
+    null[e] = true;
+    for (k, ed) in raw.edges.iter().enumerate() {
+        if k != e && ed.start == ed.end {
+            let (d0, d1) = ed.curve.domain();
+            if ed.curve.period().is_none()
+                && d0.is_finite()
+                && d1.is_finite()
+                && edge_length(&ed.curve, (d0, d1)) <= tol::LINEAR
+            {
+                null[k] = true;
+            }
+        }
+    }
+    // Keep edges that would empty a loop, matching `without_null`.
+    for face in &raw.faces {
+        for (_, uses) in &face.bounds {
+            if uses.iter().all(|u| null[u.edge]) {
+                for u in uses {
+                    null[u.edge] = false;
+                }
+            }
+        }
+    }
+    if !null[e] {
+        return None;
+    }
+    let mut emap = vec![usize::MAX; raw.edges.len()];
+    let mut next_idx = 0usize;
+    for (i, &is_null) in null.iter().enumerate() {
+        if !is_null {
+            emap[i] = next_idx;
+            next_idx += 1;
+        }
+    }
+    *raw = super::topology::without_null(std::mem::take(raw), &null);
+    let old_held_edges = std::mem::take(&mut raw.held_edges);
+    for (k, tol_e) in old_held_edges {
+        if emap[k] != usize::MAX {
+            raw.held_edges.insert(emap[k], tol_e);
+        }
+    }
+    *pre_replaced = pre_replaced
+        .iter()
+        .filter_map(|&k| (emap[k] != usize::MAX).then_some(emap[k]))
+        .collect();
+    // Surviving edges incident to the merged vertex no longer match their original STEP pcurves
+    // at that end; drop their stale file pcurves so the builder projects onto the moved vertex.
+    for (k, ed) in raw.edges.iter().enumerate() {
+        if (ed.start == keep || ed.end == keep) && !pre_replaced.contains(&k) {
+            pre_replaced.push(k);
+        }
+    }
+    Some(Healed {
+        moved: 0.5 * chord,
+        at: mid,
+        what: format!("edge #{edge_id}"),
+        surfaces: 0.0,
+    })
+}
+
+/// Nudges vertex `v` onto the meeting of its incident surfaces (within `max_move`) when `v`
+/// itself sits farther from its faces than `MAX_SHARE * shortest_v`, so subsequent `midway()`
+/// passes can pin incident edges to the improved corner.
+fn try_snap_vertex(
+    raw: &mut Raw,
+    v: usize,
+    shortest_v: f64,
+    max_move: f64,
+    pre_replaced: &mut Vec<usize>,
+) -> Option<Healed> {
+    let widened = |gap: f64| {
+        if gap <= tol::LINEAR {
+            tol::LINEAR
+        } else {
+            GAP_MARGIN * gap
+        }
+    };
+    let budget = MAX_SHARE * shortest_v;
+    let p = raw.points[v];
+    let inc_edges: Vec<usize> = (0..raw.edges.len())
+        .filter(|&e| raw.edges[e].start == v || raw.edges[e].end == v)
+        .collect();
+    let mut inc_faces: Vec<usize> = inc_edges
+        .iter()
+        .flat_map(|&e| raw.edges[e].faces.iter().copied())
+        .collect();
+    inc_faces.sort_unstable();
+    inc_faces.dedup();
+    if inc_faces.is_empty() {
+        return None;
+    }
+    let cur_gap = inc_faces
+        .iter()
+        .map(|&f| surface_gap(&raw.faces[f].surface, p))
+        .fold(0.0, f64::max);
+    if widened(cur_gap) <= budget {
+        return None;
+    }
+    let step_cap = max_move.min(budget).min(2.0 * cur_gap);
+    let surfaces: Vec<&Surface> = inc_faces.iter().map(|&f| &raw.faces[f].surface).collect();
+    let on: Vec<On> = surfaces.iter().map(|&s| On::Surface(s)).collect();
+    let mut best: Option<(Point3, f64)> = None;
+    if let Some((x, r)) = touching_centre(p, &surfaces)
+        && x.dist(p) <= step_cap
+    {
+        best = Some((x, r));
+    }
+    let (nx, nw, _, solved) = nearest_meeting(p, &on, Some(step_cap));
+    if solved && nx.dist(p) <= step_cap && best.is_none_or(|(_, r)| nw < r) {
+        best = Some((nx, nw));
+    }
+    let (x, new_gap) = best?;
+    if new_gap >= cur_gap || widened(new_gap) > budget || x.dist(p) <= tol::LINEAR {
+        return None;
+    }
+    let moved = x.dist(p);
+    raw.points[v] = x;
+    for e in inc_edges {
+        if !pre_replaced.contains(&e) {
+            pre_replaced.push(e);
+        }
+    }
+    Some(Healed {
+        moved,
+        at: x,
+        what: format!("vertex #{}", raw.vertex_ids[v]),
+        surfaces: 0.0,
+    })
+}
+
+/// Splits long incident edges of vertex `v` near `v` where `v` itself meets its faces and edge
+/// ends within `MAX_SHARE * shortest_v`, so a wider interior gap further along a long edge does
+/// not inflate `v`'s tolerance past `MAX_SHARE` of a short edge ending at `v`.
+/// Collapses degenerate 2-edge strip faces whose two bounding edges connect the same two vertices
+/// and either collapse onto the same 1-D curve in surface parameters (zero UV area) or stay within
+/// a tiny micro-strip, sewing the two neighbouring faces directly across the better-fitting edge
+/// (or its [`midway`] curve between the two neighbours).
+fn collapse_degenerate_strip_faces(
+    ctx: &Ctx,
+    raw: &mut Raw,
+    pre_replaced: &mut Vec<usize>,
+) -> Option<Healed> {
+    let mut moved: Option<Healed> = None;
+    let use_ends = |r: &Raw, u: &super::topology::Use| {
+        let ed = &r.edges[u.edge];
+        if !u.reversed {
+            (ed.start, ed.end)
+        } else {
+            (ed.end, ed.start)
+        }
+    };
+    const MAX_COLLAPSES: usize = 64;
+    for _ in 0..MAX_COLLAPSES {
+        if ctx.poll().is_err() {
+            break;
+        }
+        struct Pick {
+            f: usize,
+            keep: usize,
+            keep_in_f_rev: bool,
+            drop: usize,
+            drop_in_f_rev: bool,
+            drop_face: usize,
+            new_curve: Option<Curve>,
+            w3: f64,
+            mid_pt: Point3,
+            face_id: u64,
+        }
+        let mut choice: Option<Pick> = None;
+        for f in 0..raw.faces.len() {
+            let face = &raw.faces[f];
+            if face.bounds.len() != 1 || !face.points.is_empty() || face.bounds[0].1.len() != 2 {
+                continue;
+            }
+            let u0 = face.bounds[0].1[0];
+            let u1 = face.bounds[0].1[1];
+            let (e0, e1) = (u0.edge, u1.edge);
+            if e0 == e1 {
+                continue;
+            }
+            let (s0, t0) = use_ends(raw, &u0);
+            let (s1, t1) = use_ends(raw, &u1);
+            if s0 == t0 || s0 != t1 || t0 != s1 {
+                continue;
+            }
+            let (ed0, ed1) = (&raw.edges[e0], &raw.edges[e1]);
+            if ed0.faces.len() != 2 || ed1.faces.len() != 2 {
+                continue;
+            }
+            let Some(fa) = ed0.faces.iter().copied().find(|&x| x != f) else {
+                continue;
+            };
+            let Some(fb) = ed1.faces.iter().copied().find(|&x| x != f) else {
+                continue;
+            };
+            if fa == fb {
+                continue;
+            }
+            let (Some(r0), Some(r1)) = (file_range(raw, e0), file_range(raw, e1)) else {
+                continue;
+            };
+            let chord = raw.points[s0].dist(raw.points[t0]);
+            if chord <= tol::LINEAR {
+                continue;
+            }
+            const N: usize = 8;
+            let sample_use =
+                |ed: &super::topology::RawEdge, r: (f64, f64), rev: bool| -> Vec<Point3> {
+                    (0..=N)
+                        .map(|k| {
+                            let frac = k as f64 / N as f64;
+                            let t = if !rev {
+                                r.0 + (r.1 - r.0) * frac
+                            } else {
+                                r.1 - (r.1 - r.0) * frac
+                            };
+                            ed.curve.eval(t)
+                        })
+                        .collect()
+                };
+            let pts0 = sample_use(ed0, r0, u0.reversed);
+            let pts1 = sample_use(ed1, r1, u1.reversed);
+            let mid_pt = pts0[N / 2] + (pts1[N / 2] - pts0[N / 2]) * 0.5;
+            // Parameterization-invariant 3D Hausdorff width between the two bounding edges.
+            let mut w3 = 0.0_f64;
+            for p in &pts0[1..N] {
+                let d = pts1
+                    .iter()
+                    .map(|q| p.dist(*q))
+                    .fold(f64::INFINITY, f64::min);
+                w3 = w3.max(d);
+            }
+            for p in &pts1[1..N] {
+                let d = pts0
+                    .iter()
+                    .map(|q| p.dist(*q))
+                    .fold(f64::INFINITY, f64::min);
+                w3 = w3.max(d);
+            }
+            let sf = &face.surface;
+            let non_periodic = sf.u_period().is_none() && sf.v_period().is_none();
+            let mut w_uv = f64::INFINITY;
+            if non_periodic {
+                let mut poly = Vec::with_capacity(2 * N);
+                for p in &pts0[..N] {
+                    poly.push(sf.project(*p));
+                }
+                for p in &pts1[..N] {
+                    poly.push(sf.project(*p));
+                }
+                let mut twice_area = 0.0_f64;
+                for i in 0..poly.len() {
+                    let a = poly[i];
+                    let b = poly[(i + 1) % poly.len()];
+                    twice_area += a.x * b.y - b.x * a.y;
+                }
+                let uv_mid = sf.project(mid_pt);
+                let (_, su, sv) = sf.d1(uv_mid.x, uv_mid.y);
+                let area_mm2 = 0.5 * twice_area.abs() * su.cross(sv).norm();
+                w_uv = area_mm2 / chord;
+            }
+            let zero_uv_needle = non_periodic && w_uv <= 1e-4 && w3 <= 0.05 && w3 <= 0.35 * chord;
+            let micro_strip = chord <= 0.05 && w3 <= 5e-3 && w3 <= 0.25 * chord;
+            // A non-periodic 2-edge strip whose surface pinches to a singular pole at an endpoint
+            // (|su x sv| tiny relative to |su|*|sv| or tiny derivative norm) collapses to an
+            // un-meshable needle when the degenerate pole edges are dropped.
+            let pinched_pole = non_periodic && w3 <= 0.05 && w3 <= 0.35 * chord && {
+                let is_pinched = |p: Point3| {
+                    let uv = sf.project(p);
+                    let (_, su, sv) = sf.d1(uv.x, uv.y);
+                    let nu = su.norm();
+                    let nv = sv.norm();
+                    let area = su.cross(sv).norm();
+                    nu <= 1e-3 || nv <= 1e-3 || area <= 1e-2 * nu * nv
+                };
+                is_pinched(raw.points[s0]) || is_pinched(raw.points[t0])
+            };
+            if !zero_uv_needle && !micro_strip && !pinched_pole {
+                continue;
+            }
+            let face_id = face.id;
+            let gap0 = curve_gap(&raw.edges[e0].curve, r0, &raw.faces[fa].surface).max(curve_gap(
+                &raw.edges[e0].curve,
+                r0,
+                &raw.faces[fb].surface,
+            ));
+            let gap1 = curve_gap(&raw.edges[e1].curve, r1, &raw.faces[fa].surface).max(curve_gap(
+                &raw.edges[e1].curve,
+                r1,
+                &raw.faces[fb].surface,
+            ));
+            let len0 = edge_length(&raw.edges[e0].curve, r0);
+            let len1 = edge_length(&raw.edges[e1].curve, r1);
+            let fb_has_e0 = raw.faces[fb]
+                .bounds
+                .iter()
+                .any(|(_, us)| us.iter().any(|u| u.edge == e0));
+            let fa_has_e1 = raw.faces[fa]
+                .bounds
+                .iter()
+                .any(|(_, us)| us.iter().any(|u| u.edge == e1));
+            struct SideOption {
+                keep: usize,
+                keep_rev: bool,
+                drop: usize,
+                drop_rev: bool,
+                drop_face: usize,
+                new_curve: Option<Curve>,
+                gap: f64,
+            }
+            let try_side = |raw: &mut Raw,
+                            keep: usize,
+                            keep_rev: bool,
+                            r_keep: (f64, f64),
+                            len_keep: f64,
+                            gap_keep: f64,
+                            drop: usize,
+                            drop_rev: bool,
+                            drop_face: usize,
+                            blocked: bool|
+             -> Option<SideOption> {
+                if blocked {
+                    return None;
+                }
+                if gap_keep <= 0.05 && GAP_MARGIN * gap_keep <= MAX_SHARE * len_keep {
+                    return Some(SideOption {
+                        keep,
+                        keep_rev,
+                        drop,
+                        drop_rev,
+                        drop_face,
+                        new_curve: None,
+                        gap: gap_keep,
+                    });
+                }
+                // Try refitting the surviving edge midway between the two neighbour surfaces.
+                let old_faces = raw.edges[keep].faces.clone();
+                for fi in &mut raw.edges[keep].faces {
+                    if *fi == f {
+                        *fi = drop_face;
+                    }
+                }
+                let refit = midway(ctx, raw, keep, r_keep, gap_keep.max(w3));
+                raw.edges[keep].faces = old_faces;
+                if let Some((c, rm)) = refit {
+                    let gm = curve_gap(&c, rm, &raw.faces[fa].surface).max(curve_gap(
+                        &c,
+                        rm,
+                        &raw.faces[fb].surface,
+                    ));
+                    let lm = edge_length(&c, rm);
+                    if gm <= 0.05 && GAP_MARGIN * gm <= MAX_SHARE * lm {
+                        return Some(SideOption {
+                            keep,
+                            keep_rev,
+                            drop,
+                            drop_rev,
+                            drop_face,
+                            new_curve: Some(c),
+                            gap: gm,
+                        });
+                    }
+                }
+                None
+            };
+            let opt0 = try_side(
+                raw,
+                e0,
+                u0.reversed,
+                r0,
+                len0,
+                gap0,
+                e1,
+                u1.reversed,
+                fb,
+                fb_has_e0,
+            );
+            let opt1 = try_side(
+                raw,
+                e1,
+                u1.reversed,
+                r1,
+                len1,
+                gap1,
+                e0,
+                u0.reversed,
+                fa,
+                fa_has_e1,
+            );
+            let pick = match (opt0, opt1) {
+                (Some(a), Some(b)) => Some(if a.gap <= b.gap { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(opt) = pick {
+                choice = Some(Pick {
+                    f,
+                    keep: opt.keep,
+                    keep_in_f_rev: opt.keep_rev,
+                    drop: opt.drop,
+                    drop_in_f_rev: opt.drop_rev,
+                    drop_face: opt.drop_face,
+                    new_curve: opt.new_curve,
+                    w3,
+                    mid_pt,
+                    face_id,
+                });
+                break;
+            }
+        }
+        let Some(Pick {
+            f,
+            keep,
+            keep_in_f_rev,
+            drop,
+            drop_in_f_rev,
+            drop_face,
+            new_curve,
+            w3,
+            mid_pt,
+            face_id,
+        }) = choice
+        else {
+            break;
+        };
+        if let Some(c) = new_curve {
+            raw.edges[keep].curve = c;
+            if !pre_replaced.contains(&keep) {
+                pre_replaced.push(keep);
+            }
+        }
+        for (_, uses) in &mut raw.faces[drop_face].bounds {
+            for u in uses {
+                if u.edge == drop {
+                    u.edge = keep;
+                    u.reversed = (u.reversed == drop_in_f_rev) ^ keep_in_f_rev;
+                }
+            }
+        }
+        for fi in &mut raw.edges[keep].faces {
+            if *fi == f {
+                *fi = drop_face;
+            }
+        }
+        // Remove face `f` and remap face indices > f.
+        raw.faces.remove(f);
+        for shell in &mut raw.shells {
+            shell.retain(|&fi| fi != f);
+            for fi in shell {
+                if *fi > f {
+                    *fi -= 1;
+                }
+            }
+        }
+        for ed in &mut raw.edges {
+            for fi in &mut ed.faces {
+                if *fi > f {
+                    *fi -= 1;
+                }
+            }
+        }
+        // Remove edge `drop` and remap edge indices > drop.
+        raw.edges.remove(drop);
+        for face in &mut raw.faces {
+            for (_, uses) in &mut face.bounds {
+                for u in uses {
+                    if u.edge > drop {
+                        u.edge -= 1;
+                    }
+                }
+            }
+        }
+        let old_held = std::mem::take(&mut raw.held_edges);
+        for (ei, tol_e) in old_held {
+            if ei == drop {
+                continue;
+            }
+            let ni = if ei > drop { ei - 1 } else { ei };
+            raw.held_edges.insert(ni, tol_e);
+        }
+        *pre_replaced = pre_replaced
+            .iter()
+            .filter_map(|&ei| {
+                if ei == drop {
+                    None
+                } else if ei > drop {
+                    Some(ei - 1)
+                } else {
+                    Some(ei)
+                }
+            })
+            .collect();
+        moved = farther_move(
+            moved,
+            Some(Healed {
+                moved: w3,
+                at: mid_pt,
+                what: format!("face #{face_id}"),
+                surfaces: 0.0,
+            }),
+        );
+    }
+    moved
+}
+
+/// Snaps vertices that sit just off a surface pole (within the file's uncertainty) onto the
+/// exact pole when doing so does not worsen their gap to any incident face or curve, so the pole's
+/// degenerate parameter span is recognised without introducing sub-tolerance stub edges.
+fn snap_near_pole_vertices(raw: &mut Raw, stated: Option<f64>) -> Option<Healed> {
+    let limit = stated.unwrap_or(1e-5).clamp(tol::LINEAR, 1e-4);
+    let mut moved: Option<Healed> = None;
+    let n_faces = raw.faces.len();
+    for f in 0..n_faces {
+        let poles = super::topology::poles(&raw.faces[f].surface);
+        if poles.is_empty() {
+            continue;
+        }
+        let mut verts = Vec::new();
+        for (_, uses) in &raw.faces[f].bounds {
+            for u in uses {
+                let ed = &raw.edges[u.edge];
+                verts.push(ed.start);
+                verts.push(ed.end);
+            }
+        }
+        verts.sort_unstable();
+        verts.dedup();
+        for v in verts {
+            let old_p = raw.points[v];
+            let Some(pole) = poles.iter().copied().find(|&p| {
+                let d = old_p.dist(p);
+                d > tol::LINEAR && d <= limit
+            }) else {
+                continue;
+            };
+            let mut old_worst = 0.0_f64;
+            let mut new_worst = 0.0_f64;
+            let mut incident_faces = Vec::new();
+            for ed in &raw.edges {
+                if ed.start != v && ed.end != v {
+                    continue;
+                }
+                let t_old = param_of(&ed.curve, old_p);
+                let t_new = param_of(&ed.curve, pole);
+                old_worst = old_worst.max(ed.curve.eval(t_old).dist(old_p));
+                new_worst = new_worst.max(ed.curve.eval(t_new).dist(pole));
+                incident_faces.extend_from_slice(&ed.faces);
+            }
+            incident_faces.sort_unstable();
+            incident_faces.dedup();
+            for fi in incident_faces {
+                let s = &raw.faces[fi].surface;
+                old_worst = old_worst.max(surface_gap(s, old_p));
+                new_worst = new_worst.max(surface_gap(s, pole));
+            }
+            if new_worst <= old_worst.max(tol::LINEAR) {
+                let shift = old_p.dist(pole);
+                raw.points[v] = pole;
+                moved = farther_move(
+                    moved,
+                    Some(Healed {
+                        moved: shift,
+                        at: pole,
+                        what: format!("vertex #{}", raw.vertex_ids[v]),
+                        surfaces: 0.0,
+                    }),
+                );
+            }
+        }
+    }
+    moved
+}
+
+/// Resolves tiny numerical overlaps at zero-angle tangent cusps between two circular arcs on a
+/// planar face: when two nearly externally/internally tangent circles overlap by sub-micron noise
+/// and their shared vertex sits on the overlapping side of the two circle-circle intersections,
+/// moving the vertex to the diverging intersection point removes the interior wire crossing.
+fn fix_tangent_circle_cusps(raw: &mut Raw) -> Option<Healed> {
+    let mut moved: Option<Healed> = None;
+    let use_ends = |r: &Raw, u: &super::topology::Use| {
+        let ed = &r.edges[u.edge];
+        if !u.reversed {
+            (ed.start, ed.end)
+        } else {
+            (ed.end, ed.start)
+        }
+    };
+    for f in 0..raw.faces.len() {
+        let Surface::Plane(pl) = raw.faces[f].surface.clone() else {
+            continue;
+        };
+        let bounds = raw.faces[f].bounds.clone();
+        for (_, uses) in &bounds {
+            let n = uses.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let ua = uses[i];
+                let ub = uses[(i + 1) % n];
+                if ua.edge == ub.edge {
+                    continue;
+                }
+                let (_, v) = use_ends(raw, &ua);
+                let (vb, _) = use_ends(raw, &ub);
+                if v != vb {
+                    continue;
+                }
+                let (Curve::Circle(ca), Curve::Circle(cb)) =
+                    (&raw.edges[ua.edge].curve, &raw.edges[ub.edge].curve)
+                else {
+                    continue;
+                };
+                if ca.frame.z.cross(pl.frame.z).norm() > 1e-4
+                    || cb.frame.z.cross(pl.frame.z).norm() > 1e-4
+                {
+                    continue;
+                }
+                let proj = |p: Point3| {
+                    let d = p - pl.frame.origin;
+                    Vec2::new(d.dot(pl.frame.x), d.dot(pl.frame.y))
+                };
+                let p_a = proj(ca.frame.origin);
+                let p_b = proj(cb.frame.origin);
+                let v2 = proj(raw.points[v]);
+                let d = p_a.dist(p_b);
+                if d <= 1e-6 {
+                    continue;
+                }
+                let (ra, rb) = (ca.radius, cb.radius);
+                let ext_overlap = d < ra + rb && (ra + rb) - d <= 1e-4;
+                let int_overlap = d > (ra - rb).abs() && d - (ra - rb).abs() <= 1e-4;
+                if !ext_overlap && !int_overlap {
+                    continue;
+                }
+                let a_dist = (ra * ra - rb * rb + d * d) / (2.0 * d);
+                let h = ((ra + a_dist) * (ra - a_dist)).max(0.0).sqrt();
+                if h <= 1e-9 || 2.0 * h > 5e-3 {
+                    continue;
+                }
+                let u = (p_b - p_a) * (1.0 / d);
+                let perp = Vec2::new(-u.y, u.x);
+                let mid = p_a + u * a_dist;
+                let q1 = mid + perp * h;
+                let q2 = mid - perp * h;
+                let (Some(ra_rng), Some(rb_rng)) =
+                    (file_range(raw, ua.edge), file_range(raw, ub.edge))
+                else {
+                    continue;
+                };
+                // Unit 2D tangent leaving `v` along `ua` (backward) and along `ub` (forward).
+                let away =
+                    |ed_idx: usize, rng: (f64, f64), leave_from_start: bool| -> Option<Vec2> {
+                        let dt = (rng.1 - rng.0) * 1e-3;
+                        let (t0, t1) = if leave_from_start {
+                            (rng.0, rng.0 + dt)
+                        } else {
+                            (rng.1, rng.1 - dt)
+                        };
+                        let dv = proj(raw.edges[ed_idx].curve.eval(t1))
+                            - proj(raw.edges[ed_idx].curve.eval(t0));
+                        let len = dv.norm();
+                        (len > 1e-12).then_some(dv * (1.0 / len))
+                    };
+                // `ua` ends at `v`, so leaving `v` into `ua` goes backward along `ua`:
+                // if `!ua.reversed`, `v == ed.end` (leave from end -> false); else leave from start.
+                let Some(ta_dir) = away(ua.edge, ra_rng, ua.reversed) else {
+                    continue;
+                };
+                // `ub` starts at `v`, so leaving `v` into `ub` goes forward along `ub`:
+                // if `!ub.reversed`, `v == ed.start` (leave from start -> true); else leave from end.
+                let Some(tb_dir) = away(ub.edge, rb_rng, !ub.reversed) else {
+                    continue;
+                };
+                if ta_dir.dot(tb_dir) <= 0.999 {
+                    continue;
+                }
+                let dir_sum = ta_dir + tb_dir;
+                let dir = dir_sum * (1.0 / dir_sum.norm());
+                let s1 = (q1 - v2).dot(dir);
+                let s2 = (q2 - v2).dot(dir);
+                let (q_best, s_best) = if s1 >= s2 { (q1, s1) } else { (q2, s2) };
+                if s_best <= 1e-7 || q_best.dist(v2) > 5e-3 {
+                    continue;
+                }
+                let p_new = pl.frame.origin + pl.frame.x * q_best.x + pl.frame.y * q_best.y;
+                let shift = raw.points[v].dist(p_new);
+                raw.points[v] = p_new;
+                moved = farther_move(
+                    moved,
+                    Some(Healed {
+                        moved: shift,
+                        at: p_new,
+                        what: format!("vertex #{}", raw.vertex_ids[v]),
+                        surfaces: 0.0,
+                    }),
+                );
+            }
+        }
+    }
+    moved
+}
+
+/// Zips localized inverted bowtie tips on non-periodic faces where two adjacent manifold boundary
+/// edges meeting at a shared vertex cross each other in UV space close to that vertex, sewing the
+/// two neighbouring faces directly along the zipped tail.
+fn zip_crossed_face_tips(
+    ctx: &Ctx,
+    raw: &mut Raw,
+    pre_replaced: &mut Vec<usize>,
+) -> Option<Healed> {
+    let mut moved: Option<Healed> = None;
+    let use_ends = |r: &Raw, u: &super::topology::Use| {
+        let ed = &r.edges[u.edge];
+        if !u.reversed {
+            (ed.start, ed.end)
+        } else {
+            (ed.end, ed.start)
+        }
+    };
+    let seg_cross = |a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2| -> Option<(f64, f64)> {
+        let da = a1 - a0;
+        let db = b1 - b0;
+        let denom = da.x * db.y - da.y * db.x;
+        if denom.abs() <= 1e-14 {
+            return None;
+        }
+        let c = b0 - a0;
+        let s = (c.x * db.y - c.y * db.x) / denom;
+        let t = (c.x * da.y - c.y * da.x) / denom;
+        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+            Some((s, t))
+        } else {
+            None
+        }
+    };
+    const MAX_ZIPS: usize = 16;
+    for _ in 0..MAX_ZIPS {
+        if ctx.poll().is_err() {
+            break;
+        }
+        struct ZipPick {
+            f: usize,
+            v: usize,
+            ea: usize,
+            eb: usize,
+            fa: usize,
+            fb: usize,
+            ta: f64,
+            tb: f64,
+            p_mid: Point3,
+            keep_a_tail: bool,
+            gap: f64,
+            face_id: u64,
+        }
+        let mut choice: Option<ZipPick> = None;
+        'faces: for f in 0..raw.faces.len() {
+            let face = &raw.faces[f];
+            if face.bounds.len() != 1 || !face.points.is_empty() {
+                continue;
+            }
+            let sf = &face.surface;
+            if sf.u_period().is_some() || sf.v_period().is_some() {
+                continue;
+            }
+            let uses = &face.bounds[0].1;
+            let n = uses.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                let ua = uses[i];
+                let ub = uses[(i + 1) % n];
+                let (ea, eb) = (ua.edge, ub.edge);
+                if ea == eb {
+                    continue;
+                }
+                let (_, v) = use_ends(raw, &ua);
+                let (vb, _) = use_ends(raw, &ub);
+                if v != vb {
+                    continue;
+                }
+                let (eda, edb) = (&raw.edges[ea], &raw.edges[eb]);
+                if eda.start == eda.end
+                    || edb.start == edb.end
+                    || eda.faces.len() != 2
+                    || edb.faces.len() != 2
+                {
+                    continue;
+                }
+                let Some(fa) = eda.faces.iter().copied().find(|&x| x != f) else {
+                    continue;
+                };
+                let Some(fb) = edb.faces.iter().copied().find(|&x| x != f) else {
+                    continue;
+                };
+                if fa == fb {
+                    continue;
+                }
+                let (Some(ra), Some(rb)) = (file_range(raw, ea), file_range(raw, eb)) else {
+                    continue;
+                };
+                // Sample going AWAY from `v`:
+                // `ua` ends at `v`, so leaving `v` into `ua`: if `!ua.reversed` start at `ra.1` -> `ra.0`; else `ra.0` -> `ra.1`.
+                // `ub` starts at `v`, so leaving `v` into `ub`: if `!ub.reversed` start at `rb.0` -> `rb.1`; else `rb.1` -> `rb.0`.
+                const M: usize = 32;
+                let sample_away = |ed: &super::topology::RawEdge,
+                                   r: (f64, f64),
+                                   from_start: bool|
+                 -> Vec<(f64, Vec2)> {
+                    let span = (r.1 - r.0) * 0.45;
+                    (0..=M)
+                        .map(|k| {
+                            let frac = k as f64 / M as f64;
+                            let t = if from_start {
+                                r.0 + span * frac
+                            } else {
+                                r.1 - span * frac
+                            };
+                            (t, sf.project(ed.curve.eval(t)))
+                        })
+                        .collect()
+                };
+                let sa = sample_away(eda, ra, ua.reversed);
+                let sb = sample_away(edb, rb, !ub.reversed);
+                let mut best: Option<(usize, f64, f64)> = None;
+                for ia in 0..M {
+                    for ib in 0..M {
+                        if ia == 0 && ib == 0 {
+                            continue;
+                        }
+                        if let Some((pa_f, pb_f)) =
+                            seg_cross(sa[ia].1, sa[ia + 1].1, sb[ib].1, sb[ib + 1].1)
+                        {
+                            let ta = sa[ia].0 + (sa[ia + 1].0 - sa[ia].0) * pa_f;
+                            let tb = sb[ib].0 + (sb[ib + 1].0 - sb[ib].0) * pb_f;
+                            let score = ia + ib;
+                            if best.is_none_or(|b| score > b.0) {
+                                best = Some((score, ta, tb));
+                            }
+                        }
+                    }
+                }
+                let Some((_, ta, tb)) = best else {
+                    continue;
+                };
+                let pa3 = eda.curve.eval(ta);
+                let pb3 = edb.curve.eval(tb);
+                let cross_gap = pa3.dist(pb3);
+                if cross_gap > 0.05 {
+                    continue;
+                }
+                let p_mid = pa3 + (pb3 - pa3) * 0.5;
+                let tail_len = p_mid.dist(raw.points[v]);
+                if tail_len <= 1e-3 || tail_len > 5.0 {
+                    continue;
+                }
+                let ta_range = if ua.reversed { (ra.0, ta) } else { (ta, ra.1) };
+                let tb_range = if !ub.reversed { (rb.0, tb) } else { (tb, rb.1) };
+                let gap_a = curve_gap(&eda.curve, ta_range, &raw.faces[fa].surface).max(curve_gap(
+                    &eda.curve,
+                    ta_range,
+                    &raw.faces[fb].surface,
+                ));
+                let gap_b = curve_gap(&edb.curve, tb_range, &raw.faces[fa].surface).max(curve_gap(
+                    &edb.curve,
+                    tb_range,
+                    &raw.faces[fb].surface,
+                ));
+                let best_gap = gap_a.min(gap_b);
+                if best_gap > 0.05 {
+                    continue;
+                }
+                choice = Some(ZipPick {
+                    f,
+                    v,
+                    ea,
+                    eb,
+                    fa,
+                    fb,
+                    ta,
+                    tb,
+                    p_mid,
+                    keep_a_tail: gap_a <= gap_b,
+                    gap: best_gap.max(cross_gap),
+                    face_id: face.id,
+                });
+                break 'faces;
+            }
+        }
+        let Some(ZipPick {
+            f,
+            v,
+            ea,
+            eb,
+            fa,
+            fb,
+            ta,
+            tb,
+            p_mid,
+            keep_a_tail,
+            gap,
+            face_id,
+        }) = choice
+        else {
+            break;
+        };
+        let (va, half_a) = super::topology::split_read_edge(raw, ea, ta);
+        let tail_a = if raw.edges[ea].start == v || raw.edges[ea].end == v {
+            ea
+        } else {
+            half_a
+        };
+        let (vb, half_b) = super::topology::split_read_edge(raw, eb, tb);
+        let tail_b = if raw.edges[eb].start == v || raw.edges[eb].end == v {
+            eb
+        } else {
+            half_b
+        };
+        // Merge split vertices `va` and `vb` into `va` at `p_mid`, and remove `vb`.
+        raw.points[va] = p_mid;
+        for ed in &mut raw.edges {
+            if ed.start == vb {
+                ed.start = va;
+            }
+            if ed.end == vb {
+                ed.end = va;
+            }
+        }
+        for face in &mut raw.faces {
+            for pv in &mut face.points {
+                if *pv == vb {
+                    *pv = va;
+                }
+            }
+        }
+        // Remove `tail_a` and `tail_b` from face `f`.
+        for (_, uses) in &mut raw.faces[f].bounds {
+            uses.retain(|u| u.edge != tail_a && u.edge != tail_b);
+        }
+        raw.edges[tail_a].faces.retain(|&fi| fi != f);
+        raw.edges[tail_b].faces.retain(|&fi| fi != f);
+        // Sew `fa` and `fb` directly across `keep_tail`, dropping `drop_tail`.
+        let (keep_tail, drop_tail, drop_face) = if keep_a_tail {
+            (tail_a, tail_b, fb)
+        } else {
+            (tail_b, tail_a, fa)
+        };
+        let (drop_start, drop_end) = (raw.edges[drop_tail].start, raw.edges[drop_tail].end);
+        let keep_start = raw.edges[keep_tail].start;
+        for (_, uses) in &mut raw.faces[drop_face].bounds {
+            for u in uses {
+                if u.edge == drop_tail {
+                    let want_s = if !u.reversed { drop_start } else { drop_end };
+                    u.edge = keep_tail;
+                    u.reversed = keep_start != want_s;
+                }
+            }
+        }
+        raw.edges[keep_tail].faces.push(drop_face);
+        // Mark split edges as replaced so stale pcurves are dropped if needed.
+        for ei in [ea, half_a, eb, half_b] {
+            if !pre_replaced.contains(&ei) {
+                pre_replaced.push(ei);
+            }
+        }
+        // Remove `drop_tail` and remap edge indices > `drop_tail`.
+        raw.edges.remove(drop_tail);
+        for face in &mut raw.faces {
+            for (_, uses) in &mut face.bounds {
+                for u in uses {
+                    if u.edge > drop_tail {
+                        u.edge -= 1;
+                    }
+                }
+            }
+        }
+        let old_held = std::mem::take(&mut raw.held_edges);
+        for (ei, tol_e) in old_held {
+            if ei == drop_tail {
+                continue;
+            }
+            let ni = if ei > drop_tail { ei - 1 } else { ei };
+            raw.held_edges.insert(ni, tol_e);
+        }
+        *pre_replaced = pre_replaced
+            .iter()
+            .filter_map(|&ei| {
+                if ei == drop_tail {
+                    None
+                } else if ei > drop_tail {
+                    Some(ei - 1)
+                } else {
+                    Some(ei)
+                }
+            })
+            .collect();
+        // Remove unused vertex `vb` and remap vertex indices > `vb`.
+        raw.points.remove(vb);
+        raw.vertex_ids.remove(vb);
+        if vb < raw.vertex_sources.len() {
+            raw.vertex_sources.remove(vb);
+        }
+        for ed in &mut raw.edges {
+            if ed.start > vb {
+                ed.start -= 1;
+            }
+            if ed.end > vb {
+                ed.end -= 1;
+            }
+        }
+        for face in &mut raw.faces {
+            for pv in &mut face.points {
+                if *pv > vb {
+                    *pv -= 1;
+                }
+            }
+        }
+        let old_vheld = std::mem::take(&mut raw.held);
+        for (vi, tol_v) in old_vheld {
+            if vi == vb {
+                continue;
+            }
+            let ni = if vi > vb { vi - 1 } else { vi };
+            raw.held.insert(ni, tol_v);
+        }
+        moved = farther_move(
+            moved,
+            Some(Healed {
+                moved: gap,
+                at: p_mid,
+                what: format!("face #{face_id}"),
+                surfaces: 0.0,
+            }),
+        );
+    }
+    moved
+}
+
 /// Keeps a solid's geometry as the file has it where healing could not make it meet within
 /// [`tol::LINEAR`]: each edge and vertex that misses its faces by more gets a local tolerance that
 /// holds the gap it measures, as the exporting system's own does. What the file states as its
 /// uncertainty does not bound that: exporters write gaps wider than they state. An edge that
 /// misses by more than `stated`, or too far for a short edge meeting it to hold, takes a curve
 /// [`midway`] between its faces where that one misses by less; a file pcurve looser than a short
-/// edge at its ends can hold is dropped so the builder projects the 3-D curve instead. A tolerance
-/// past [`MAX_SHARE`] of an edge it holds is an error.
+/// edge at its ends can hold is dropped so the builder projects the 3-D curve instead. A short
+/// edge whose ends lie closer than its own tolerance allows (within `stated`) collapses into one
+/// vertex, and a long edge whose interior gap would inflate a short-edge vertex splits near that
+/// vertex so each piece carries its own local tolerance. A tolerance past [`MAX_SHARE`] of an edge
+/// it holds is an error.
 ///
 /// Polls `ctx` at each edge and vertex, and gives up at a cancel, which its caller's next poll
 /// reports.
@@ -2358,35 +3491,19 @@ pub(super) fn tolerate(
     raw: &mut Raw,
     stated: Option<f64>,
 ) -> std::result::Result<Tolerated, String> {
-    let file = raw.clone();
-    let mut ranges = Vec::with_capacity(raw.edges.len());
-    let mut replaced = Vec::new();
-    let mut dropped_pcurves = Vec::new();
-    let mut edges = Vec::with_capacity(raw.edges.len());
-    let mut vertices = vec![tol::LINEAR; raw.points.len()];
-    // Each edge's file range and length, and the shortest file edge ending at each vertex, so an
-    // edge whose curve or pcurve stays within `stated` but misses too far for a short edge beside
-    // it can still take a midway curve or drop its loose pcurves.
-    let mut file_ranges = Vec::with_capacity(raw.edges.len());
-    let mut file_shortest = vec![f64::INFINITY; raw.points.len()];
-    for e in 0..raw.edges.len() {
-        if ctx.poll().is_err() {
-            return Err(CANCELED.into());
-        }
-        let Some(r) = file_range(raw, e) else {
-            return Err(format!(
-                "edge #{} has no stretch between its vertices",
-                raw.edges[e].id
-            ));
-        };
-        let length = edge_length(&raw.edges[e].curve, r);
-        let edge = &raw.edges[e];
-        file_shortest[edge.start] = file_shortest[edge.start].min(length);
-        file_shortest[edge.end] = file_shortest[edge.end].min(length);
-        file_ranges.push((r, length));
-    }
-    // The shortest final edge ending at each vertex.
-    let mut shortest = vec![f64::INFINITY; raw.points.len()];
+    const MAX_ROUNDS: usize = 64;
+    let collapse_limit = stated.unwrap_or(1e-2).min(MAX_HEAL);
+    let mut pre_replaced: Vec<usize> = Vec::new();
+    let mut extra_moved: Option<Healed> = snap_near_pole_vertices(raw, stated);
+    extra_moved = farther_move(extra_moved, fix_tangent_circle_cusps(raw));
+    extra_moved = farther_move(
+        extra_moved,
+        zip_crossed_face_tips(ctx, raw, &mut pre_replaced),
+    );
+    extra_moved = farther_move(
+        extra_moved,
+        collapse_degenerate_strip_faces(ctx, raw, &mut pre_replaced),
+    );
     let widened = |gap: f64| {
         if gap <= tol::LINEAR {
             tol::LINEAR
@@ -2394,147 +3511,258 @@ pub(super) fn tolerate(
             GAP_MARGIN * gap
         }
     };
-    for e in 0..raw.edges.len() {
-        if ctx.poll().is_err() {
-            return Err(CANCELED.into());
-        }
-        let (mut r, mut length) = file_ranges[e];
-        let mut faces = raw.edges[e].faces.clone();
-        faces.sort_unstable();
-        faces.dedup();
-        let limit = length
-            .min(file_shortest[raw.edges[e].start])
-            .min(file_shortest[raw.edges[e].end]);
-        let too_wide = |g: f64| {
-            let t = widened(g);
-            t > tol::LINEAR && t > MAX_SHARE * limit
-        };
-        // Evaluate file pcurves first so any pcurve dropped as too wide for a short neighbour is
-        // excluded from `file_distance` when measuring the 3-D curve's gap onto its faces.
-        let (kept_pg, dropped) = match stated {
-            Some(s) => pcurve_gaps(raw, e, &faces, r, s, too_wide),
-            None => (0.0, Vec::new()),
-        };
-        let mut gap = faces
-            .iter()
-            .map(|&f| {
-                curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
-                    file_distance(raw, e, f, r, t, &dropped).unwrap_or(f64::INFINITY)
-                })
-            })
-            .fold(0.0, f64::max);
-        if (gap > stated.unwrap_or(tol::LINEAR) || too_wide(gap))
-            && let Some((c, rm)) = midway(ctx, raw, e, r, gap)
-        {
-            let gm = faces
-                .iter()
-                .map(|&f| curve_gap(&c, rm, &raw.faces[f].surface))
-                .fold(0.0, f64::max);
-            if gm < gap {
-                (r, gap) = (rm, gm);
-                length = edge_length(&c, rm);
-                // The new curve has its own parameter. A widened tolerance
-                // can hide the old pcurve falling short of the next use.
-                replaced.push(e);
-                raw.edges[e].curve = c;
+    'round: for round in 0..MAX_ROUNDS {
+        let pass_file = raw.clone();
+        let mut ranges = Vec::with_capacity(raw.edges.len());
+        let mut replaced: Vec<usize> = pre_replaced.clone();
+        let mut dropped_pcurves = Vec::new();
+        let mut edges = Vec::with_capacity(raw.edges.len());
+        let mut vertices = vec![tol::LINEAR; raw.points.len()];
+        let mut file_ranges = Vec::with_capacity(raw.edges.len());
+        let mut file_shortest = vec![f64::INFINITY; raw.points.len()];
+        for e in 0..raw.edges.len() {
+            if ctx.poll().is_err() {
+                return Err(CANCELED.into());
             }
+            let Some(r) = file_range(raw, e) else {
+                return Err(format!(
+                    "edge #{} has no stretch between its vertices",
+                    raw.edges[e].id
+                ));
+            };
+            let length = edge_length(&raw.edges[e].curve, r);
+            let edge = &raw.edges[e];
+            file_shortest[edge.start] = file_shortest[edge.start].min(length);
+            file_shortest[edge.end] = file_shortest[edge.end].min(length);
+            file_ranges.push((r, length));
         }
-        // The file's pcurves are kept where they lie within its stated uncertainty of the
-        // curve they are paired with and fit every incident edge's share, and the edge's
-        // tolerance holds them: not the midway curve, whose parameter they do not share.
-        if replaced.last() != Some(&e) {
-            gap = gap.max(kept_pg);
-            dropped_pcurves.extend(dropped.into_iter().map(|idx| (e, idx)));
-        }
-        let edge = &raw.edges[e];
-        let t = widened(gap);
-        if stated.is_none()
-            && replaced.last() != Some(&e)
-            && let Some(given) = raw.pcurves.get(&edge.id)
-        {
-            // When `stated` is absent, drop any file NURBS pcurve that misses past `t` on the
-            // whole edge so splitting cannot accept it on one piece while rejecting it on another.
-            let mut ts = sample_params(&edge.curve, r, 8);
-            ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
-            for (idx, (id, pc)) in given.iter().enumerate() {
-                let fails = faces.iter().any(|&f| {
-                    let face = &raw.faces[f];
-                    matches!(face.surface, Surface::Nurbs(_))
-                        && raw.surface_ids.get(&face.id) == Some(id)
-                        && ts.iter().any(|&param| {
-                            file_uv(pc, param).map_or(f64::INFINITY, |uv| {
-                                face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(param))
-                            }) > t
+        let mut shortest = vec![f64::INFINITY; raw.points.len()];
+        for e in 0..raw.edges.len() {
+            if ctx.poll().is_err() {
+                return Err(CANCELED.into());
+            }
+            let (mut r, mut length) = file_ranges[e];
+            let mut faces = raw.edges[e].faces.clone();
+            faces.sort_unstable();
+            faces.dedup();
+            let limit = length
+                .min(file_shortest[raw.edges[e].start])
+                .min(file_shortest[raw.edges[e].end]);
+            let too_wide = |g: f64| {
+                let t = widened(g);
+                t > tol::LINEAR && t > MAX_SHARE * limit
+            };
+            let already_replaced = pre_replaced.contains(&e);
+            let (kept_pg, dropped) = if already_replaced {
+                (0.0, Vec::new())
+            } else {
+                match stated {
+                    Some(s) => pcurve_gaps(raw, e, &faces, r, s, too_wide),
+                    None => (0.0, Vec::new()),
+                }
+            };
+            let mut gap = faces
+                .iter()
+                .map(|&f| {
+                    if already_replaced {
+                        curve_gap(&raw.edges[e].curve, r, &raw.faces[f].surface)
+                    } else {
+                        curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
+                            file_distance(raw, e, f, r, t, &dropped).unwrap_or(f64::INFINITY)
                         })
-                });
-                if fails {
-                    dropped_pcurves.push((e, idx));
+                    }
+                })
+                .fold(0.0, f64::max);
+            let end_gap = raw.edges[e]
+                .curve
+                .eval(r.0)
+                .dist(raw.points[raw.edges[e].start])
+                .max(
+                    raw.edges[e]
+                        .curve
+                        .eval(r.1)
+                        .dist(raw.points[raw.edges[e].end]),
+                );
+            let mut replaced_now = false;
+            let mut candidate: Option<(Curve, (f64, f64))> = None;
+            if gap <= stated.unwrap_or(tol::LINEAR)
+                && !too_wide(gap)
+                && too_wide(end_gap)
+                && raw.edges[e].start != raw.edges[e].end
+            {
+                let mut ts = sample_params(&raw.edges[e].curve, r, 8);
+                ts.sort_by(f64::total_cmp);
+                ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (r.1 - r.0));
+                if ts.len() >= 2 {
+                    let last = ts.len() - 1;
+                    let pts: Vec<Point3> = ts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| match i {
+                            0 => raw.points[raw.edges[e].start],
+                            i if i == last => raw.points[raw.edges[e].end],
+                            _ => raw.edges[e].curve.eval(t),
+                        })
+                        .collect();
+                    if let Ok(sp) = BSpline::interpolate(&pts) {
+                        let c = Curve::BSpline(sp);
+                        let rm = c.domain();
+                        candidate = Some((c, rm));
+                    }
                 }
             }
+            if candidate.is_none()
+                && (gap > stated.unwrap_or(tol::LINEAR) || too_wide(gap.max(end_gap)))
+            {
+                candidate = midway(ctx, raw, e, r, gap.max(end_gap));
+            }
+            if let Some((c, rm)) = candidate {
+                let gm = faces
+                    .iter()
+                    .map(|&f| curve_gap(&c, rm, &raw.faces[f].surface))
+                    .fold(0.0, f64::max);
+                let new_end_gap = c
+                    .eval(rm.0)
+                    .dist(raw.points[raw.edges[e].start])
+                    .max(c.eval(rm.1).dist(raw.points[raw.edges[e].end]));
+                if gm.max(new_end_gap) < gap.max(end_gap) {
+                    (r, gap) = (rm, gm);
+                    length = edge_length(&c, rm);
+                    if !already_replaced {
+                        replaced.push(e);
+                    }
+                    replaced_now = true;
+                    raw.edges[e].curve = c;
+                }
+            }
+            if !already_replaced && !replaced_now {
+                gap = gap.max(kept_pg);
+                dropped_pcurves.extend(dropped.into_iter().map(|idx| (e, idx)));
+            }
+            let edge = &raw.edges[e];
+            let t = widened(gap);
+            if stated.is_none()
+                && !already_replaced
+                && !replaced_now
+                && let Some(given) = raw.pcurves.get(&edge.id)
+            {
+                let mut ts = sample_params(&edge.curve, r, 8);
+                ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
+                for (idx, (id, pc)) in given.iter().enumerate() {
+                    let fails = faces.iter().any(|&f| {
+                        let face = &raw.faces[f];
+                        matches!(face.surface, Surface::Nurbs(_))
+                            && raw.surface_ids.get(&face.id) == Some(id)
+                            && ts.iter().any(|&param| {
+                                file_uv(pc, param).map_or(f64::INFINITY, |uv| {
+                                    face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(param))
+                                }) > t
+                            })
+                    });
+                    if fails {
+                        dropped_pcurves.push((e, idx));
+                    }
+                }
+            }
+            if t > tol::LINEAR && t > MAX_SHARE * length {
+                if round + 1 < MAX_ROUNDS {
+                    extra_moved =
+                        farther_move(extra_moved, movement(&pass_file, raw, &BTreeSet::new()));
+                    pre_replaced = replaced;
+                    if let Some(m) =
+                        try_collapse_short_edge(raw, e, collapse_limit, &mut pre_replaced)
+                    {
+                        extra_moved = farther_move(extra_moved, Some(m));
+                        continue 'round;
+                    }
+                }
+                return Err(format!(
+                    "edge #{} misses its faces by {gap:.1e} mm, too far for an edge {length:.1e} mm long",
+                    raw.edges[e].id
+                ));
+            }
+            for (v, at) in [(edge.start, r.0), (edge.end, r.1)] {
+                let p = raw.points[v];
+                let far = faces
+                    .iter()
+                    .map(|&f| surface_gap(&raw.faces[f].surface, p))
+                    .fold(edge.curve.eval(at).dist(p), f64::max);
+                vertices[v] = vertices[v].max(t).max(widened(far));
+                shortest[v] = shortest[v].min(length);
+            }
+            ranges.push(r);
+            edges.push(t);
         }
-        if t > tol::LINEAR && t > MAX_SHARE * length {
-            return Err(format!(
-                "edge #{} misses its faces by {gap:.1e} mm, too far for an edge {length:.1e} mm long",
-                edge.id
-            ));
+        // Measure movement before any edge split so replaced curves are sampled over their full span.
+        let pass_moved = movement(&pass_file, raw, &BTreeSet::new());
+        let orig_vertices = vertices.len();
+        for v in 0..orig_vertices {
+            if ctx.poll().is_err() {
+                return Err(CANCELED.into());
+            }
+            if vertices[v] > tol::LINEAR
+                && vertices[v] > MAX_SHARE * shortest[v]
+                && try_split_for_vertex(
+                    raw,
+                    v,
+                    stated,
+                    &mut ranges,
+                    &mut edges,
+                    &mut replaced,
+                    &mut dropped_pcurves,
+                    &shortest,
+                )
+            {
+                (vertices, shortest) = recompute_vertices(raw, &ranges, &edges);
+            }
         }
-        for (v, at) in [(edge.start, r.0), (edge.end, r.1)] {
-            let p = raw.points[v];
-            let far = faces
-                .iter()
-                .map(|&f| surface_gap(&raw.faces[f].surface, p))
-                .fold(edge.curve.eval(at).dist(p), f64::max);
-            vertices[v] = vertices[v].max(t).max(widened(far));
-            shortest[v] = shortest[v].min(length);
+        for (v, &t) in vertices.iter().enumerate() {
+            if ctx.poll().is_err() {
+                return Err(CANCELED.into());
+            }
+            if t > tol::LINEAR && t > MAX_SHARE * shortest[v] {
+                if round + 1 < MAX_ROUNDS {
+                    let mut next_replaced = replaced.clone();
+                    if let Some(m) =
+                        try_snap_vertex(raw, v, shortest[v], collapse_limit, &mut next_replaced)
+                    {
+                        extra_moved = farther_move(extra_moved, farther_move(pass_moved, Some(m)));
+                        pre_replaced = next_replaced;
+                        continue 'round;
+                    }
+                }
+                return Err(format!(
+                    "vertex #{} lies {:.1e} mm off its edges and faces, too far for an edge {:.1e} mm \
+                     long that ends at it",
+                    raw.vertex_ids[v],
+                    t / GAP_MARGIN,
+                    shortest[v]
+                ));
+            }
         }
-        ranges.push(r);
-        edges.push(t);
+        // If tolerant curve replacement collapsed any 2-edge strip onto a zero-area UV needle,
+        // collapse that strip now and re-verify the remaining topology.
+        let mut next_pre = pre_replaced.clone();
+        for &e in &replaced {
+            if !next_pre.contains(&e) {
+                next_pre.push(e);
+            }
+        }
+        if let Some(m) = collapse_degenerate_strip_faces(ctx, raw, &mut next_pre) {
+            pre_replaced = next_pre;
+            extra_moved = farther_move(extra_moved, farther_move(pass_moved, Some(m)));
+            continue 'round;
+        }
+        return Ok(Tolerated {
+            ranges,
+            replaced,
+            dropped_pcurves,
+            vertices,
+            edges,
+            moved: farther_move(extra_moved, pass_moved),
+        });
     }
-    // Measure movement before any edge split so replaced curves are sampled over their full span.
-    let moved = movement(&file, raw, &BTreeSet::new());
-    let orig_vertices = vertices.len();
-    for v in 0..orig_vertices {
-        if ctx.poll().is_err() {
-            return Err(CANCELED.into());
-        }
-        if vertices[v] > tol::LINEAR
-            && vertices[v] > MAX_SHARE * shortest[v]
-            && try_split_for_vertex(
-                raw,
-                v,
-                stated,
-                &mut ranges,
-                &mut edges,
-                &mut replaced,
-                &mut dropped_pcurves,
-                &shortest,
-            )
-        {
-            (vertices, shortest) = recompute_vertices(raw, &ranges, &edges);
-        }
-    }
-    for (v, &t) in vertices.iter().enumerate() {
-        if ctx.poll().is_err() {
-            return Err(CANCELED.into());
-        }
-        if t > tol::LINEAR && t > MAX_SHARE * shortest[v] {
-            return Err(format!(
-                "vertex #{} lies {:.1e} mm off its edges and faces, too far for an edge {:.1e} mm \
-                 long that ends at it",
-                raw.vertex_ids[v],
-                t / GAP_MARGIN,
-                shortest[v]
-            ));
-        }
-    }
-    Ok(Tolerated {
-        ranges,
-        replaced,
-        dropped_pcurves,
-        vertices,
-        edges,
-        moved,
-    })
+    Err(String::from("tolerant healing did not converge"))
 }
 
 /// Where `raw` first disagrees with itself by more than [`tol::LINEAR`]: an edge that does not end
@@ -3801,5 +5029,214 @@ mod tests {
                 .is_none_or(|h| h.surfaces < 1e-12 && h.moved < 1e-12),
             "trimmed-away flap outside [0, 0.1]^2 should report zero movement, got {h_out:?}"
         );
+    }
+
+    #[test]
+    fn a_short_edge_within_stated_that_cannot_hold_its_gap_collapses() {
+        use crate::step::topology::{RawEdge, RawFace, Use};
+
+        // Three-edge triangle on z = 0 where edge #20 is 4e-3 mm long and also borders a plane at
+        // z = 3e-3 mm (so its midway gap of 1.5e-3 mm exceeds MAX_SHARE * 4e-3 mm), while the
+        // other two edges are 10 mm long.
+        let mut raw = Raw {
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(4e-3, 0.0, 0.0),
+                Point3::new(2e-3, 10.0, 0.0),
+            ],
+            vertex_ids: vec![1, 2, 3],
+            vertex_sources: vec![vec![1], vec![2], vec![3]],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Z),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![
+                    Use {
+                        edge: 0,
+                        reversed: false,
+                    },
+                    Use {
+                        edge: 1,
+                        reversed: false,
+                    },
+                    Use {
+                        edge: 2,
+                        reversed: false,
+                    },
+                ],
+            )],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 11,
+            name: String::new(),
+            surface: plane(Point3::new(0.0, 0.0, 3e-3), Vec3::Z),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve: Curve::Line(Line {
+                origin: Point3::ZERO,
+                dir: Vec3::X,
+            }),
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 21,
+            curve: Curve::Line(Line::through(raw.points[1], raw.points[2]).unwrap().0),
+            start: 1,
+            end: 2,
+            faces: vec![0],
+            sources: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 22,
+            curve: Curve::Line(Line::through(raw.points[2], raw.points[0]).unwrap().0),
+            start: 2,
+            end: 0,
+            faces: vec![0],
+            sources: vec![],
+        });
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
+        assert_eq!(raw.edges.len(), 2, "short edge should collapse");
+        assert_eq!(
+            raw.points.len(),
+            2,
+            "endpoints should merge into one vertex"
+        );
+        assert!(t.moved.is_some());
+    }
+
+    #[test]
+    fn an_edge_ending_short_of_its_vertex_takes_midway_when_too_wide_for_a_neighbour() {
+        use crate::step::topology::{RawEdge, RawFace};
+
+        // A bounded B-spline lying exactly on z = 0 and y = 0 over x in [0, 1], while its start
+        // vertex sits at x = -2e-3 (2e-3 mm past the curve end) beside a 4e-3 mm neighbour edge.
+        let curve = Curve::BSpline(
+            BSpline::new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            )
+            .unwrap(),
+        );
+        let mut raw = Raw {
+            points: vec![
+                Point3::new(-2e-3, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(-2e-3, 4e-3, 0.0),
+            ],
+            vertex_ids: vec![1, 2, 3],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Z),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.faces.push(RawFace {
+            id: 11,
+            name: String::new(),
+            surface: plane(Point3::ZERO, Vec3::Y),
+            reversed: false,
+            bounds: vec![],
+            points: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve,
+            start: 0,
+            end: 1,
+            faces: vec![0, 1],
+            sources: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 21,
+            curve: Curve::Line(Line {
+                origin: raw.points[0],
+                dir: Vec3::Y,
+            }),
+            start: 0,
+            end: 2,
+            faces: vec![0],
+            sources: vec![],
+        });
+
+        let t = tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
+        assert!(
+            t.replaced.contains(&0),
+            "short-ended edge should be refitted"
+        );
+        assert_eq!(t.vertices[0], tol::LINEAR);
+    }
+
+    #[test]
+    fn a_vertex_just_off_a_sphere_pole_snaps_to_the_pole() {
+        use crate::geom::Sphere;
+        use crate::step::topology::{RawEdge, RawFace, Use};
+
+        // Radius-2 sphere centred at the origin with its north pole at (0, 0, 2). Vertex #1 sits
+        // 3e-7 mm off the pole on the meridian circle in the XZ plane, well within stated
+        // uncertainty 1e-3 mm. Snapping it onto the exact pole removes the pole offset without
+        // worsening any curve or face gap.
+        let r = 2.0_f64;
+        let off = 3e-7_f64;
+        let pole = Point3::new(0.0, 0.0, r);
+        let near_pole = Point3::new(off, 0.0, (r * r - off * off).sqrt());
+        let eq = Point3::new(r, 0.0, 0.0);
+        let meridian = Curve::Circle(Circle {
+            frame: Frame::new(Point3::ZERO, Vec3::Y, Vec3::X).unwrap(),
+            radius: r,
+        });
+        let mut raw = Raw {
+            points: vec![eq, near_pole],
+            vertex_ids: vec![1, 2],
+            vertex_sources: vec![vec![1], vec![2]],
+            ..Raw::default()
+        };
+        raw.faces.push(RawFace {
+            id: 10,
+            name: String::new(),
+            surface: Surface::Sphere(Sphere {
+                frame: Frame::WORLD,
+                radius: r,
+            }),
+            reversed: false,
+            bounds: vec![(
+                true,
+                vec![Use {
+                    edge: 0,
+                    reversed: false,
+                }],
+            )],
+            points: vec![],
+        });
+        raw.edges.push(RawEdge {
+            id: 20,
+            curve: meridian,
+            start: 0,
+            end: 1,
+            faces: vec![0],
+            sources: vec![],
+        });
+
+        let healed = snap_near_pole_vertices(&mut raw, Some(1e-3)).expect("pole vertex snaps");
+        assert!(raw.points[1].dist(pole) <= 1e-12, "pt={:?}", raw.points[1]);
+        assert!((healed.moved - off).abs() < 1e-10);
     }
 }
