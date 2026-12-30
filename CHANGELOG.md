@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+STEP export now trims stored 2-D spline pcurves to their edge's parameter
+range when any uncovered endpoint shortfall lies within the edge's tolerance,
+and projects and fits a new full-range pcurve when a stored spline pcurve falls
+further short instead of writing an under-covering pcurve or omitting it.
+
 STEP contact joining now recognises single-vertex bounded curves whose
 endpoints meet within a small fraction of their full length as closed rings,
 preventing tolerant closed B-spline rings in multi-edge loops from being
