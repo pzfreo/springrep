@@ -2507,24 +2507,24 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         });
     }
     if let PCurve::Spline { uv } = &co.pcurve {
-        return Some(trim_pcurve_spline(
+        return trim_pcurve_spline(
             uv.degree(),
             uv.knots(),
             uv.control_points(),
             None,
             edge.range,
             placed,
-        ));
+        );
     }
     if let PCurve::Rational { uv } = &co.pcurve {
-        return Some(trim_pcurve_spline(
+        return trim_pcurve_spline(
             uv.degree(),
             uv.knots(),
             uv.control_points(),
             uv.weights(),
             edge.range,
             placed,
-        ));
+        );
     }
     if let Surface::Plane(pl) = s {
         let local = |p: Point3| {
@@ -2662,8 +2662,12 @@ fn trim_pcurve_spline(
     weights: Option<&[f64]>,
     range: (f64, f64),
     placed: impl Fn(Vec2) -> Vec2,
-) -> Curve2 {
+) -> Option<Curve2> {
     let (a, b) = (knots[degree], knots[knots.len() - 1 - degree]);
+    let domain_slack = 1e-7 * (b - a).abs().max(1.0);
+    if range.0 < a - domain_slack || range.1 > b + domain_slack {
+        return None;
+    }
     let slack = 1e-12 * (b - a).abs().max(1.0);
     let snap = |t: f64| {
         let t = t.clamp(a, b);
@@ -2675,17 +2679,17 @@ fn trim_pcurve_spline(
     };
     let (t0, t1) = (snap(range.0), snap(range.1));
     if (t0 <= a && t1 >= b) || t0 >= t1 {
-        return Curve2::Spline {
+        return Some(Curve2::Spline {
             degree,
             knots: knots.to_vec(),
             ctrl: ctrl.iter().map(|p| placed(Vec2::new(p.x, p.y))).collect(),
             weights: weights.map(<[f64]>::to_vec),
-        };
+        });
     }
     let rational = weights.is_some();
     let row = homogeneous(ctrl, weights);
     let (out_knots, pts) = crate::geom::spline_piece(degree, knots, &row, (t0, t1));
-    Curve2::Spline {
+    Some(Curve2::Spline {
         degree,
         knots: out_knots,
         ctrl: cartesian(&pts)
@@ -2693,7 +2697,7 @@ fn trim_pcurve_spline(
             .map(|p| placed(Vec2::new(p.x, p.y)))
             .collect(),
         weights: rational.then(|| pts.iter().map(|q| q[3]).collect()),
-    }
+    })
 }
 
 /// Fit budget for a pcurve on an edge with local tolerance `edge_tol`.
@@ -3976,5 +3980,21 @@ mod tests {
             let kept = whole_fans(&u, radial_v, raw_fans);
             assert_eq!(kept.len(), 2);
         }
+    }
+
+    #[test]
+    fn trim_pcurve_spline_rejects_under_covering_knot_domain() {
+        let knots = [0.2, 0.2, 0.8, 0.8];
+        let ctrl = [Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)];
+        // Exact coverage and interior sub-range succeed.
+        assert!(trim_pcurve_spline(1, &knots, &ctrl, None, (0.2, 0.8), |q| q).is_some());
+        assert!(trim_pcurve_spline(1, &knots, &ctrl, None, (0.3, 0.7), |q| q).is_some());
+        // Sub-tolerance round-off outside [a, b] is tolerated.
+        assert!(
+            trim_pcurve_spline(1, &knots, &ctrl, None, (0.2 - 1e-10, 0.8 + 1e-10), |q| q).is_some()
+        );
+        // Genuine under-coverage at either end is rejected instead of emitting an invalid PCURVE.
+        assert!(trim_pcurve_spline(1, &knots, &ctrl, None, (0.199, 0.8), |q| q).is_none());
+        assert!(trim_pcurve_spline(1, &knots, &ctrl, None, (0.2, 0.801), |q| q).is_none());
     }
 }
