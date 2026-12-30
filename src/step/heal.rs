@@ -1596,6 +1596,8 @@ pub(super) struct Tolerated {
     /// Specific file pcurves dropped as `(raw_edge_index, pcurve_index)` where keeping them
     /// would require a tolerance wider than a short neighbour edge can hold.
     pub dropped_pcurves: Vec<(usize, usize)>,
+    /// Original pre-`tolerate` face index for each surviving face in `raw.faces`.
+    pub face_origin: Vec<usize>,
     pub moved: Option<Healed>,
 }
 
@@ -1758,19 +1760,20 @@ fn pcurve_gaps(
     e: usize,
     faces: &[usize],
     r: (f64, f64),
-    stated: f64,
+    stated: Option<f64>,
     too_wide: impl Fn(f64) -> bool,
-) -> (f64, Vec<usize>) {
+) -> (f64, Vec<usize>, Vec<(usize, f64)>) {
     let edge = &raw.edges[e];
     let Some(given) = raw.pcurves.get(&edge.id) else {
-        return (0.0, Vec::new());
+        return (0.0, Vec::new(), Vec::new());
     };
     let mut ts = sample_params(&edge.curve, r, 8);
     ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
     let mut worst: f64 = 0.0;
     let mut dropped = Vec::new();
+    let mut gaps = Vec::new();
     for (idx, (id, pc)) in given.iter().enumerate() {
-        let mut pc_worst: Option<f64> = None;
+        let mut pc_max: Option<f64> = None;
         for &f in faces {
             let face = &raw.faces[f];
             if raw.surface_ids.get(&face.id) != Some(id) {
@@ -1805,19 +1808,22 @@ fn pcurve_gaps(
                     break;
                 }
             }
-            if gap <= stated {
-                pc_worst = Some(pc_worst.map_or(gap, |w| w.max(gap)));
-            }
+            pc_max = Some(pc_max.map_or(gap, |w| w.max(gap)));
         }
-        if let Some(gap) = pc_worst {
-            if too_wide(gap) {
-                dropped.push(idx);
-            } else {
-                worst = worst.max(gap);
+        if let Some(gap) = pc_max {
+            gaps.push((idx, gap));
+            if let Some(s) = stated
+                && gap <= s
+            {
+                if too_wide(gap) {
+                    dropped.push(idx);
+                } else {
+                    worst = worst.max(gap);
+                }
             }
         }
     }
-    (worst, dropped)
+    (worst, dropped, gaps)
 }
 
 /// A curve for edge `e` over its file range `r` halfway between its two faces, through its
@@ -2406,7 +2412,7 @@ fn try_collapse_short_edge(
     };
     raw.points.remove(drop);
     raw.vertex_ids.remove(drop);
-    if !raw.vertex_sources.is_empty() {
+    if drop < raw.vertex_sources.len() {
         raw.vertex_sources.remove(drop);
     }
     let old_held = std::mem::take(&mut raw.held);
@@ -2568,6 +2574,7 @@ fn collapse_degenerate_strip_faces(
     ctx: &Ctx,
     raw: &mut Raw,
     pre_replaced: &mut Vec<usize>,
+    face_origin: &mut Vec<usize>,
 ) -> Option<Healed> {
     let mut moved: Option<Healed> = None;
     let use_ends = |r: &Raw, u: &super::topology::Use| {
@@ -2874,6 +2881,9 @@ fn collapse_degenerate_strip_faces(
         }
         // Remove face `f` and remap face indices > f.
         raw.faces.remove(f);
+        if f < face_origin.len() {
+            face_origin.remove(f);
+        }
         for shell in &mut raw.shells {
             shell.retain(|&fi| fi != f);
             for fi in shell {
@@ -3274,8 +3284,16 @@ fn zip_crossed_face_tips(
                 let Some((_, ta, tb)) = best else {
                     continue;
                 };
+                if (ta - ra.0).min(ra.1 - ta) <= 1e-9 * (ra.1 - ra.0)
+                    || (tb - rb.0).min(rb.1 - tb) <= 1e-9 * (rb.1 - rb.0)
+                {
+                    continue;
+                }
                 let pa3 = eda.curve.eval(ta);
                 let pb3 = edb.curve.eval(tb);
+                if pa3.dist(raw.points[v]) <= 1e-4 || pb3.dist(raw.points[v]) <= 1e-4 {
+                    continue;
+                }
                 let cross_gap = pa3.dist(pb3);
                 if cross_gap > 0.05 {
                     continue;
@@ -3489,6 +3507,7 @@ pub(super) fn tolerate(
     const MAX_ROUNDS: usize = 64;
     let collapse_limit = stated.unwrap_or(1e-2).min(MAX_HEAL);
     let mut pre_replaced: Vec<usize> = Vec::new();
+    let mut face_origin: Vec<usize> = (0..raw.faces.len()).collect();
     let mut extra_moved: Option<Healed> = snap_near_pole_vertices(raw, stated);
     extra_moved = farther_move(extra_moved, fix_tangent_circle_cusps(raw));
     extra_moved = farther_move(
@@ -3497,7 +3516,7 @@ pub(super) fn tolerate(
     );
     extra_moved = farther_move(
         extra_moved,
-        collapse_degenerate_strip_faces(ctx, raw, &mut pre_replaced),
+        collapse_degenerate_strip_faces(ctx, raw, &mut pre_replaced, &mut face_origin),
     );
     let widened = |gap: f64| {
         if gap <= tol::LINEAR {
@@ -3548,13 +3567,10 @@ pub(super) fn tolerate(
                 t > tol::LINEAR && t > MAX_SHARE * limit
             };
             let already_replaced = pre_replaced.contains(&e);
-            let (kept_pg, dropped) = if already_replaced {
-                (0.0, Vec::new())
+            let (kept_pg, dropped, pc_gaps) = if already_replaced {
+                (0.0, Vec::new(), Vec::new())
             } else {
-                match stated {
-                    Some(s) => pcurve_gaps(raw, e, &faces, r, s, too_wide),
-                    None => (0.0, Vec::new()),
-                }
+                pcurve_gaps(raw, e, &faces, r, stated, too_wide)
             };
             let mut gap = faces
                 .iter()
@@ -3579,7 +3595,36 @@ pub(super) fn tolerate(
                         .dist(raw.points[raw.edges[e].end]),
                 );
             let mut replaced_now = false;
-            let mut candidate: Option<(Curve, (f64, f64))> = None;
+            let try_accept = |raw: &mut Raw,
+                              c: Curve,
+                              rm: (f64, f64),
+                              r: &mut (f64, f64),
+                              gap: &mut f64,
+                              length: &mut f64,
+                              replaced: &mut Vec<usize>,
+                              replaced_now: &mut bool| {
+                let gm = faces
+                    .iter()
+                    .map(|&f| curve_gap(&c, rm, &raw.faces[f].surface))
+                    .fold(0.0, f64::max);
+                let new_end_gap = c
+                    .eval(rm.0)
+                    .dist(raw.points[raw.edges[e].start])
+                    .max(c.eval(rm.1).dist(raw.points[raw.edges[e].end]));
+                if gm.max(new_end_gap) < gap.max(end_gap) {
+                    *r = rm;
+                    *gap = gm;
+                    *length = edge_length(&c, rm);
+                    if !already_replaced {
+                        replaced.push(e);
+                    }
+                    *replaced_now = true;
+                    raw.edges[e].curve = c;
+                    true
+                } else {
+                    false
+                }
+            };
             if gap <= stated.unwrap_or(tol::LINEAR)
                 && !too_wide(gap)
                 && too_wide(end_gap)
@@ -3602,61 +3647,42 @@ pub(super) fn tolerate(
                     if let Ok(sp) = BSpline::interpolate(&pts) {
                         let c = Curve::BSpline(sp);
                         let rm = c.domain();
-                        candidate = Some((c, rm));
+                        try_accept(
+                            raw,
+                            c,
+                            rm,
+                            &mut r,
+                            &mut gap,
+                            &mut length,
+                            &mut replaced,
+                            &mut replaced_now,
+                        );
                     }
                 }
             }
-            if candidate.is_none()
+            if !replaced_now
                 && (gap > stated.unwrap_or(tol::LINEAR) || too_wide(gap.max(end_gap)))
+                && let Some((c, rm)) = midway(ctx, raw, e, r, gap.max(end_gap))
             {
-                candidate = midway(ctx, raw, e, r, gap.max(end_gap));
-            }
-            if let Some((c, rm)) = candidate {
-                let gm = faces
-                    .iter()
-                    .map(|&f| curve_gap(&c, rm, &raw.faces[f].surface))
-                    .fold(0.0, f64::max);
-                let new_end_gap = c
-                    .eval(rm.0)
-                    .dist(raw.points[raw.edges[e].start])
-                    .max(c.eval(rm.1).dist(raw.points[raw.edges[e].end]));
-                if gm.max(new_end_gap) < gap.max(end_gap) {
-                    (r, gap) = (rm, gm);
-                    length = edge_length(&c, rm);
-                    if !already_replaced {
-                        replaced.push(e);
-                    }
-                    replaced_now = true;
-                    raw.edges[e].curve = c;
-                }
+                try_accept(
+                    raw,
+                    c,
+                    rm,
+                    &mut r,
+                    &mut gap,
+                    &mut length,
+                    &mut replaced,
+                    &mut replaced_now,
+                );
             }
             if !already_replaced && !replaced_now {
                 gap = gap.max(kept_pg);
                 dropped_pcurves.extend(dropped.into_iter().map(|idx| (e, idx)));
             }
-            let edge = &raw.edges[e];
             let t = widened(gap);
-            if !already_replaced
-                && !replaced_now
-                && let Some(given) = raw.pcurves.get(&edge.id)
-            {
-                let mut ts = sample_params(&edge.curve, r, 8);
-                ts.extend((1..64).map(|k| r.0 + (r.1 - r.0) * k as f64 / 64.0));
-                for (idx, (id, pc)) in given.iter().enumerate() {
-                    if dropped_pcurves.contains(&(e, idx)) {
-                        continue;
-                    }
-                    let fails = faces.iter().any(|&f| {
-                        let face = &raw.faces[f];
-                        matches!(face.surface, Surface::Nurbs(_))
-                            && raw.surface_ids.get(&face.id) == Some(id)
-                            && ts.iter().any(|&param| {
-                                file_uv(pc, param).map_or(f64::INFINITY, |uv| {
-                                    face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(param))
-                                }) > t
-                            })
-                    });
-                    if fails {
+            if !already_replaced && !replaced_now {
+                for &(idx, pc_gap) in &pc_gaps {
+                    if (!pc_gap.is_finite() || pc_gap > t) && !dropped_pcurves.contains(&(e, idx)) {
                         dropped_pcurves.push((e, idx));
                     }
                 }
@@ -3678,6 +3704,7 @@ pub(super) fn tolerate(
                     raw.edges[e].id
                 ));
             }
+            let edge = &raw.edges[e];
             for (v, at) in [(edge.start, r.0), (edge.end, r.1)] {
                 let p = raw.points[v];
                 let far = faces
@@ -3745,7 +3772,8 @@ pub(super) fn tolerate(
                 next_pre.push(e);
             }
         }
-        if let Some(m) = collapse_degenerate_strip_faces(ctx, raw, &mut next_pre) {
+        if let Some(m) = collapse_degenerate_strip_faces(ctx, raw, &mut next_pre, &mut face_origin)
+        {
             pre_replaced = next_pre;
             extra_moved = farther_move(extra_moved, farther_move(pass_moved, Some(m)));
             continue 'round;
@@ -3754,6 +3782,7 @@ pub(super) fn tolerate(
             ranges,
             replaced,
             dropped_pcurves,
+            face_origin,
             vertices,
             edges,
             moved: farther_move(extra_moved, pass_moved),

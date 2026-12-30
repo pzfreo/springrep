@@ -555,19 +555,38 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
                 mut fitted: HashMap<CoedgeId, Curve2>| {
         form.kept = true;
         if face_tolerant && !loops.is_empty() {
-            for (cs, lo, _) in loops {
-                let mut by = [0.0; 2];
+            let mut bys = vec![[0.0; 2]; loops.len()];
+            let mut fits_domain = true;
+            for (k, (_, lo, hi)) in loops.iter().enumerate() {
                 for i in 0..2 {
                     if let Some((a, b)) = dom[i] {
                         let period = b - a;
-                        by[i] = -((lo[i] - a) / period).floor() * period;
+                        let mid = 0.5 * (lo[i] + hi[i]);
+                        let by = if k == 0 {
+                            -((mid - 0.5 * (a + b)) / period).round() * period
+                        } else {
+                            -((mid - a) / period).floor() * period
+                        };
+                        let uv_slack = 0.01 * period;
+                        if lo[i] + by < a - uv_slack || hi[i] + by > b + uv_slack {
+                            fits_domain = false;
+                            break;
+                        }
+                        bys[k][i] = by;
                     }
                 }
-                for c in cs {
-                    let own = Vec2::new(shift[c][0] + by[0], shift[c][1] + by[1]);
-                    form.shift.insert(*c, own);
-                    if let Some(c2) = fitted.remove(c) {
-                        form.pcurves.insert(*c, Some(c2.shifted(own)));
+                if !fits_domain {
+                    break;
+                }
+            }
+            if fits_domain {
+                for ((cs, _, _), by) in loops.iter().zip(&bys) {
+                    for c in cs {
+                        let own = Vec2::new(shift[c][0] + by[0], shift[c][1] + by[1]);
+                        form.shift.insert(*c, own);
+                        if let Some(c2) = fitted.remove(c) {
+                            form.pcurves.insert(*c, Some(c2.shifted(own)));
+                        }
                     }
                 }
             }
@@ -626,7 +645,8 @@ pub(super) fn face_form(b: &Brep, f: FaceId) -> FaceForm {
         if let (Some(a), Some(z)) = (first, prev)
             && whole([z[0] - a[0], z[1] - a[1]]) != [0.0; 2]
         {
-            return kept(form, &loops, &shift, fitted);
+            form.kept = true;
+            return form;
         }
         loops.push((cs, lo, hi));
     }
