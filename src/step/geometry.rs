@@ -34,6 +34,12 @@ pub(super) struct Units {
     pub angle: f64,
 }
 
+impl Default for Units {
+    fn default() -> Self {
+        Self::MM_RAD
+    }
+}
+
 impl Units {
     pub(super) const MM_RAD: Units = Units {
         length: 1.0,
@@ -331,6 +337,11 @@ impl<'a> Geometry<'a> {
             .or_else(|_| bad(id, "expected numbers"))
     }
 
+    /// Length and angle unit scale factors of the current context.
+    pub(super) fn units(&self) -> Units {
+        self.units
+    }
+
     /// Millimetres per length unit of the current context.
     pub(super) fn length_unit(&self) -> f64 {
         self.units.length
@@ -618,22 +629,40 @@ impl<'a> Geometry<'a> {
         let surface = self.reference(id, a.get(1)).ok()?;
         let rep = self.reference(id, a.get(2)).ok()?;
         let r = self.params(rep, "DEFINITIONAL_REPRESENTATION").ok()?;
-        let [item] = r.get(1)?.as_list()? else {
-            return None;
-        };
-        Some((
-            surface,
-            self.curve_2d(self.reference(rep, Some(item)).ok()?)?,
-        ))
+        let items = r.get(1)?.as_list()?;
+        let pc = items.iter().find_map(|item| {
+            let cid = self.reference(rep, Some(item)).ok()?;
+            self.curve_2d_within(cid, 4)
+        })?;
+        Some((surface, pc))
     }
 
-    /// The pcurves `SURFACE_CURVE` or `SEAM_CURVE` `id` gives its curve, each with the surface it
-    /// lies on ([`Self::pcurve`]); none for any other curve.
+    /// The pcurves `SURFACE_CURVE`, `SEAM_CURVE`, or `INTERSECTION_CURVE` `id` (unwrapping any
+    /// `TRIMMED_CURVE`) gives its curve, each with the surface it lies on ([`Self::pcurve`]); none
+    /// for any other curve.
     pub(super) fn pcurves_of(&self, id: u64) -> Vec<(u64, PCurve)> {
+        self.pcurves_of_within(id, 4)
+    }
+
+    fn pcurves_of_within(&self, id: u64, depth: usize) -> Vec<(u64, PCurve)> {
+        if depth == 0 {
+            return Vec::new();
+        }
         let Ok(e) = self.entity(id) else {
             return Vec::new();
         };
-        let Some(a) = e.part("SURFACE_CURVE").or_else(|| e.part("SEAM_CURVE")) else {
+        if let Some(tc) = e.part("TRIMMED_CURVE") {
+            return self
+                .reference(id, tc.get(1))
+                .ok()
+                .map(|basis| self.pcurves_of_within(basis, depth - 1))
+                .unwrap_or_default();
+        }
+        let Some(a) = e
+            .part("SURFACE_CURVE")
+            .or_else(|| e.part("SEAM_CURVE"))
+            .or_else(|| e.part("INTERSECTION_CURVE"))
+        else {
             return Vec::new();
         };
         a.get(2)
@@ -653,8 +682,15 @@ impl<'a> Geometry<'a> {
         }
     }
 
-    fn curve_2d(&self, id: u64) -> Option<PCurve> {
+    fn curve_2d_within(&self, id: u64, depth: usize) -> Option<PCurve> {
+        if depth == 0 {
+            return None;
+        }
         let e = self.entity(id).ok()?;
+        if let Some(tc) = e.part("TRIMMED_CURVE") {
+            let basis = self.reference(id, tc.get(1)).ok()?;
+            return self.curve_2d_within(basis, depth - 1);
+        }
         if let Some(&kind) = SPLINE_CURVES.iter().find(|&&k| e.has(k)) {
             let k = self.params(id, kind).ok()?;
             let written = kind == SPLINE_CURVES[0];

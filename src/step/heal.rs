@@ -1329,12 +1329,28 @@ fn movement(file: &Raw, healed: &Raw, faces: &BTreeSet<usize>) -> Option<Healed>
     }
     for &f in faces {
         let (s0, s1) = (&file.faces[f].surface, &healed.faces[f].surface);
+        let track_nurbs = s0 != s1 && matches!((s0, s1), (Surface::Nurbs(_), Surface::Nurbs(_)));
+        let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut extend_uv = |uv: Vec2| {
+            u_lo = u_lo.min(uv.x);
+            u_hi = u_hi.max(uv.x);
+            v_lo = v_lo.min(uv.y);
+            v_hi = v_hi.max(uv.y);
+        };
         for (e, edge) in file.edges.iter().enumerate() {
             if !edge.faces.contains(&f) {
                 continue;
             }
+            if track_nurbs {
+                extend_uv(s0.project(file.points[edge.start]));
+                extend_uv(s0.project(file.points[edge.end]));
+            }
             for p in inner_samples(file, e, 5) {
                 let uv = s0.project(p);
+                if track_nurbs {
+                    extend_uv(uv);
+                }
                 let a = s0.eval(uv.x, uv.y);
                 let uv = s1.project_near(a, uv);
                 let b = s1.eval(uv.x, uv.y);
@@ -1346,8 +1362,21 @@ fn movement(file: &Raw, healed: &Raw, faces: &BTreeSet<usize>) -> Option<Healed>
                 );
             }
         }
-        if let (Surface::Nurbs(n0), Surface::Nurbs(_)) = (s0, s1) {
-            let ((u0, u1), (v0, v1)) = n0.domain();
+        if track_nurbs && let Surface::Nurbs(n0) = s0 {
+            let ((du0, du1), (dv0, dv1)) = n0.domain();
+            let axis_bounds = |lo: f64, hi: f64, (d0, d1): (f64, f64), period: Option<f64>| {
+                if !lo.is_finite()
+                    || !hi.is_finite()
+                    || hi <= lo + 1e-12 * (d1 - d0)
+                    || period.is_some_and(|p| hi - lo > 0.5 * p)
+                {
+                    (d0, d1)
+                } else {
+                    (lo.clamp(d0, d1), hi.clamp(d0, d1))
+                }
+            };
+            let (u0, u1) = axis_bounds(u_lo, u_hi, (du0, du1), n0.u_period());
+            let (v0, v1) = axis_bounds(v_lo, v_hi, (dv0, dv1), n0.v_period());
             for iu in 1..8 {
                 let u = u0 + (u1 - u0) * iu as f64 / 8.0;
                 for iv in 1..8 {
@@ -1726,14 +1755,27 @@ fn pcurve_gaps(
             if raw.surface_ids.get(&face.id) != Some(id) {
                 continue;
             }
-            let gap = ts
-                .iter()
-                .map(|&t| {
-                    file_uv(pc, t).map_or(f64::INFINITY, |uv| {
-                        face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+            let measure_gap = |cand: &PCurve| {
+                ts.iter()
+                    .map(|&t| {
+                        file_uv(cand, t).map_or(f64::INFINITY, |uv| {
+                            face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+                        })
                     })
-                })
-                .fold(0.0, f64::max);
+                    .fold(0.0, f64::max)
+            };
+            let mut gap = measure_gap(pc);
+            if gap > stated {
+                for rev in [false, true] {
+                    if let Some(remapped) = super::topology::remap_pcurve_domain(pc, r.0, r.1, rev)
+                    {
+                        gap = gap.min(measure_gap(&remapped));
+                        if gap <= stated {
+                            break;
+                        }
+                    }
+                }
+            }
             if gap <= stated {
                 pc_worst = Some(pc_worst.map_or(gap, |w| w.max(gap)));
             }

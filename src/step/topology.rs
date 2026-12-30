@@ -8,7 +8,7 @@
 use crate::hash::{HashMap, HashSet};
 
 use super::WRITER;
-use super::geometry::Geometry;
+use super::geometry::{Geometry, Units};
 use super::heal;
 use super::part21::Param;
 use super::read::EdgeSource;
@@ -17,7 +17,7 @@ use crate::{
     Error, Result,
     boolean::classify,
     check,
-    geom::{Circle, Cone, Curve, Line, Surface, azimuth_turns, plane_meets},
+    geom::{BSpline, Circle, Cone, Curve, Line, NurbsCurve, Surface, azimuth_turns, plane_meets},
     math::{Frame, Point3, Transform, Vec2, Vec3},
     sew::face::{self, Side, gap_is_pole, pole_free},
     tol,
@@ -95,6 +95,8 @@ pub(super) struct Raw {
     pub pcurves: HashMap<u64, Vec<(u64, PCurve)>>,
     /// The instance of each face's surface, by the face's.
     pub surface_ids: HashMap<u64, u64>,
+    /// Length and angle unit factors of the STEP representation context.
+    pub units: Units,
 }
 
 /// The parameter of the point of `c` nearest `p`; a periodic curve's within its first period.
@@ -1626,6 +1628,7 @@ struct Builder {
     /// The file's pcurves of each edge, each with the instance of the surface it lies on.
     pcurves: Vec<Vec<(u64, PCurve)>>,
     surface_ids: HashMap<u64, u64>,
+    units: Units,
 }
 
 impl Builder {
@@ -1673,6 +1676,7 @@ impl Builder {
             edges,
             pcurves,
             surface_ids: raw.surface_ids.clone(),
+            units: raw.units,
         }
     }
 
@@ -1867,8 +1871,16 @@ impl Builder {
             }
             starts.sort_by(|a, b| a.dist(hint).total_cmp(&b.dist(hint)));
         }
-        let curve = self.b.edge(self.edges[uses[k].edge]).curve.as_ref();
-        let within = self.b.edge_tolerance(self.edges[uses[k].edge]);
+        let edge_id = self.edges[uses[k].edge];
+        let edge = self.b.edge(edge_id);
+        let curve = edge.curve.as_ref();
+        let within = self.b.edge_tolerance(edge_id);
+        let start_vertex = if uses[k].reversed {
+            edge.end
+        } else {
+            edge.start
+        };
+        let start_tol = self.b.vertex_tolerance(start_vertex);
         let (mut plain, mut slits) = (Vec::new(), Vec::new());
         // A seam's two pcurves are both on its surface: one read back over the other's
         // parameters is a slit, as a projection's would be.
@@ -1879,13 +1891,18 @@ impl Builder {
                 .iter()
                 .filter(|(id, _)| *id == on)
             {
-                if let Some(track) = file_track(s, c, pc, ts, pts, first, hint, within) {
+                if let Some(track) = file_track(
+                    s, c, pc, ts, pts, first, hint, within, start_tol, self.units,
+                ) {
                     if coincides_with_twin(uses, acc, k, &track.uvs) {
                         file_slits.push(track);
                     } else {
                         plain.push(track);
                     }
                 }
+            }
+            if k > 0 && plain.len() > 1 {
+                plain.sort_by(|a, b| a.uvs[0].dist(hint).total_cmp(&b.uvs[0].dist(hint)));
             }
         }
         for st in starts {
@@ -2222,10 +2239,154 @@ fn shift_into(s: &Surface, tracks: &mut [Track], lo: Vec2, hi: Vec2) {
 /// where the use before ends, or where the surface over them, or between them, leaves the edge's
 /// curve `c` by more than `within`, the edge's tolerance: the kernel's, or one a tolerant read
 /// gave it to hold the file's pcurves (`heal::pcurve_gaps`). Such a pcurve is the curve's own
-/// place on the surface, which a projection cannot find where the surface's map nearly drops
-/// rank: there its nearest point runs off along the map's kernel.
+/// Linearly remaps a B-spline / NURBS pcurve's knot domain `[s0, s1]` onto `[t_min, t_max]`,
+/// optionally reversing its direction (`reversed == true`). Exact (preserves control points and
+/// rational weights identically, pinning exact end knots to `t_min` and `t_max`).
+pub(super) fn remap_pcurve_domain(
+    pc: &PCurve,
+    t_min: f64,
+    t_max: f64,
+    reversed: bool,
+) -> Option<PCurve> {
+    if !(t_max > t_min && t_min.is_finite() && t_max.is_finite()) {
+        return None;
+    }
+    let remap_knots = |knots: &[f64], s0: f64, s1: f64| -> Option<Vec<f64>> {
+        let span = s1 - s0;
+        if !(span > 0.0 && span.is_finite()) {
+            return None;
+        }
+        let scale = (t_max - t_min) / span;
+        let out: Vec<f64> = if reversed {
+            knots
+                .iter()
+                .rev()
+                .map(|&k| {
+                    if k == s1 {
+                        t_min
+                    } else if k == s0 {
+                        t_max
+                    } else {
+                        t_min + (s1 - k) * scale
+                    }
+                })
+                .collect()
+        } else {
+            knots
+                .iter()
+                .map(|&k| {
+                    if k == s0 {
+                        t_min
+                    } else if k == s1 {
+                        t_max
+                    } else {
+                        t_min + (k - s0) * scale
+                    }
+                })
+                .collect()
+        };
+        Some(out)
+    };
+    match pc {
+        PCurve::Rational { uv } => {
+            let (s0, s1) = uv.domain();
+            if !reversed && (s0 - t_min).abs() <= 1e-12 && (s1 - t_max).abs() <= 1e-12 {
+                return None;
+            }
+            let knots = remap_knots(uv.knots(), s0, s1)?;
+            let mut ctrl = uv.control_points().to_vec();
+            let mut weights = uv.weights().map(<[f64]>::to_vec);
+            if reversed {
+                ctrl.reverse();
+                if let Some(w) = &mut weights {
+                    w.reverse();
+                }
+            }
+            NurbsCurve::new(uv.degree(), knots, ctrl, weights)
+                .ok()
+                .map(|n| PCurve::Rational { uv: Box::new(n) })
+        }
+        PCurve::Spline { uv } => {
+            let (s0, s1) = uv.domain();
+            if !reversed && (s0 - t_min).abs() <= 1e-12 && (s1 - t_max).abs() <= 1e-12 {
+                return None;
+            }
+            let knots = remap_knots(uv.knots(), s0, s1)?;
+            let mut ctrl = uv.control_points().to_vec();
+            if reversed {
+                ctrl.reverse();
+            }
+            BSpline::new(uv.degree(), knots, ctrl)
+                .ok()
+                .map(|s| PCurve::Spline { uv: s })
+        }
+        _ => None,
+    }
+}
+
+/// Converts a STEP 2-D `PCurve` from the file's surface parameter units into kernel `(u, v)`
+/// parameters. On non-`Nurbs` surfaces, only `PCurve::Rational` is lifted so analytic line/conic
+/// pcurve handling stays unchanged.
+fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Vec<PCurve> {
+    if matches!(s, Surface::Nurbs(_)) {
+        return vec![pc.clone()];
+    }
+    if !matches!(pc, PCurve::Rational { .. }) {
+        return Vec::new();
+    }
+    let scale = |su: f64, sv: f64| {
+        if (su - 1.0).abs() <= 1e-15 && (sv - 1.0).abs() <= 1e-15 {
+            pc.clone()
+        } else {
+            pc.mapped(&|q| Vec2::new(q.x * su, q.y * sv))
+        }
+    };
+    let curve_unit = |c: &Curve| match c {
+        Curve::Line(_) => units.length,
+        Curve::Circle(_) | Curve::Ellipse(_) => units.angle,
+        _ => 1.0,
+    };
+    let (su, sv, has_angle) = match s {
+        Surface::Plane(_) => (units.length, units.length, false),
+        Surface::Cylinder(_) => (units.angle, units.length, true),
+        Surface::Cone(cone) => {
+            let cos_a = cone.half_angle.cos();
+            if cos_a.abs() <= 1e-12 {
+                return Vec::new();
+            }
+            (units.angle, units.length / cos_a, true)
+        }
+        Surface::Sphere(_) | Surface::Torus(_) => (units.angle, units.angle, true),
+        Surface::Extrusion(ext) => (
+            curve_unit(&ext.curve),
+            units.length,
+            matches!(ext.curve, Curve::Circle(_) | Curve::Ellipse(_)),
+        ),
+        Surface::Revolution(rev) => (units.angle, curve_unit(&rev.curve), true),
+        Surface::Nurbs(_) | Surface::Ruled(_) => return Vec::new(),
+    };
+    let mut out = vec![scale(su, sv)];
+    if has_angle && (units.angle - 1.0).abs() > 1e-12 {
+        let (su_rad, sv_rad) = match s {
+            Surface::Sphere(_) | Surface::Torus(_) => (1.0, 1.0),
+            Surface::Extrusion(_) => (1.0, sv),
+            Surface::Revolution(rev) => (
+                1.0,
+                if matches!(rev.curve, Curve::Circle(_) | Curve::Ellipse(_)) {
+                    1.0
+                } else {
+                    sv
+                },
+            ),
+            _ => (1.0, sv),
+        };
+        out.push(scale(su_rad, sv_rad));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn file_track(
+fn eval_file_track(
     s: &Surface,
     c: &Curve,
     pc: &PCurve,
@@ -2234,10 +2395,8 @@ fn file_track(
     first: Option<Vec2>,
     hint: Vec2,
     within: f64,
+    start_tol: f64,
 ) -> Option<Track> {
-    let Surface::Nurbs(n) = s else {
-        return None;
-    };
     let at = |t: f64| match pc {
         PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
         PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
@@ -2250,15 +2409,21 @@ fn file_track(
         whole(hint.x - start.x, s.u_period()),
         whole(hint.y - start.y, s.v_period()),
     );
-    let ((u0, u1), (v0, v1)) = n.domain();
+    let (scale_u, scale_v) = match s {
+        Surface::Nurbs(n) => {
+            let ((u0, u1), (v0, v1)) = n.domain();
+            ((u1 - u0).abs().max(1e-12), (v1 - v0).abs().max(1e-12))
+        }
+        _ => (s.u_period().unwrap_or(1.0), s.v_period().unwrap_or(1.0)),
+    };
     if let Some(f) = first {
         let q = start + d;
-        let uv_close =
-            (q.x - f.x).abs() <= 1e-9 * (u1 - u0) && (q.y - f.y).abs() <= 1e-9 * (v1 - v0);
-        let tol_close = within > tol::LINEAR && {
-            let pf = s.eval(f.x, f.y);
-            tol::within(s.eval(q.x, q.y).dist(pf), 2.0 * within, pf)
-        };
+        let uv_close = (q.x - f.x).abs() <= 1e-9 * scale_u && (q.y - f.y).abs() <= 1e-9 * scale_v;
+        let tol_close = start_tol > tol::LINEAR
+            && closes(s, f, q)
+            && pole_free(s, f) == (false, false)
+            && pole_free(s, q) == (false, false)
+            && check::carried(s, f, q) <= 2.0 * start_tol;
         if !uv_close && !tol_close {
             return None;
         }
@@ -2280,6 +2445,46 @@ fn file_track(
         uvs,
         pcurve: Some(pc.mapped(&|q| q + d)),
     })
+}
+
+/// The samples of a use read off `pc`, a pcurve the file gives its edge on surface `s`, moved by
+/// whole periods to start nearest `hint`; `None` where they do not start at `first`, where the use
+/// before ends (or within `2 * start_tol` of it on the surface when the shared vertex carries a
+/// local tolerance above `tol::LINEAR`), or where the surface over them, or between them, leaves
+/// the edge's curve `c` by more than `within`, the edge's tolerance: the kernel's, or one a
+/// tolerant read gave it to hold the file's pcurves (`heal::pcurve_gaps`). On `Surface::Nurbs` any
+/// supported file pcurve is tried; on analytic/swept/revolved surfaces `PCurve::Rational` is tried
+/// so rational pcurves keep their exact weights across round-trips. If the direct parameter range
+/// does not match `ts`, exact affine knot reparameterization (forward or reversed) is tried.
+#[allow(clippy::too_many_arguments)]
+fn file_track(
+    s: &Surface,
+    c: &Curve,
+    pc: &PCurve,
+    ts: &[f64],
+    pts: &[Point3],
+    first: Option<Vec2>,
+    hint: Vec2,
+    within: f64,
+    start_tol: f64,
+    units: Units,
+) -> Option<Track> {
+    let t_min = ts[0].min(*ts.last()?);
+    let t_max = ts[0].max(*ts.last()?);
+    for variant in step_pcurve_variants(s, pc, units) {
+        if let Some(tr) = eval_file_track(s, c, &variant, ts, pts, first, hint, within, start_tol) {
+            return Some(tr);
+        }
+        for rev in [false, true] {
+            if let Some(remapped) = remap_pcurve_domain(&variant, t_min, t_max, rev)
+                && let Some(tr) =
+                    eval_file_track(s, c, &remapped, ts, pts, first, hint, within, start_tol)
+            {
+                return Some(tr);
+            }
+        }
+    }
+    None
 }
 
 /// The `EDGE_CURVE`s each edge of a solid read comes from and the `VERTEX_POINT`s each vertex
@@ -2952,9 +3157,13 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
             (b, names, (Vec::new(), Vec::new()), Vec::new(), Vec::new())
         });
     }
+    let units = geo.units();
     let mut rd = Reader {
         geo,
-        raw: Raw::default(),
+        raw: Raw {
+            units,
+            ..Raw::default()
+        },
         vertices: HashMap::default(),
         edges: HashMap::default(),
         corners: HashMap::default(),
@@ -3016,7 +3225,10 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
 /// The part of `raw` bounded by its shells `keep`, in that order, with its own copies of the
 /// points and edges they use.
 fn shells_of(raw: &Raw, keep: &[usize]) -> Raw {
-    let mut out = Raw::default();
+    let mut out = Raw {
+        units: raw.units,
+        ..Raw::default()
+    };
     let mut face_at = vec![usize::MAX; raw.faces.len()];
     let mut edge_at = vec![usize::MAX; raw.edges.len()];
     let mut point_at = vec![usize::MAX; raw.points.len()];
@@ -3112,9 +3324,13 @@ pub(super) fn faces_of(text: &[u8]) -> Result<Brep> {
         .filter(|(_, e)| matches!(e.kind(), "OPEN_SHELL" | "CLOSED_SHELL"))
         .map(|(&id, _)| id)
         .collect();
+    let units = geo.units();
     let mut rd = Reader {
         geo: &mut geo,
-        raw: Raw::default(),
+        raw: Raw {
+            units,
+            ..Raw::default()
+        },
         vertices: HashMap::default(),
         edges: HashMap::default(),
         corners: HashMap::default(),
@@ -3622,9 +3838,13 @@ pub(super) fn sew(ctx: &Ctx, geo: &mut Geometry, tolerance: f64) -> Result<Brep>
         .filter(|(_, e)| matches!(e.kind(), "OPEN_SHELL" | "CLOSED_SHELL"))
         .map(|(&id, _)| id)
         .collect();
+    let units = geo.units();
     let mut rd = Reader {
         geo,
-        raw: Raw::default(),
+        raw: Raw {
+            units,
+            ..Raw::default()
+        },
         vertices: HashMap::default(),
         edges: HashMap::default(),
         corners: HashMap::default(),
