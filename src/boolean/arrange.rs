@@ -46,7 +46,7 @@ impl Graph<'_> {
         let tangent = direction_angle(self.oriented(tr.start_tangent(self.surface)));
         let chord_uv = match tr.map {
             UvMap::Affine { .. } => Some(tr.uv1),
-            UvMap::Projected | UvMap::Spline(_) => {
+            UvMap::Projected | UvMap::Spline(_) | UvMap::Rational(_) => {
                 tr.uv_along(self.surface, tr.param(fraction_at(tr, reach)))
             }
         };
@@ -459,7 +459,7 @@ pub(crate) fn split_sampled(
         hs.iter().map(|_| std::cell::OnceCell::new()).collect();
     let length = |h: usize| {
         *measured[h].get_or_init(|| match hs[h].map {
-            UvMap::Projected | UvMap::Spline(_) => trim_length(&hs[h]),
+            UvMap::Projected | UvMap::Spline(_) | UvMap::Rational(_) => trim_length(&hs[h]),
             UvMap::Affine { .. } => f64::INFINITY,
         })
     };
@@ -563,7 +563,7 @@ pub(crate) fn split_sampled(
         for &h in cyc {
             let n = match hs[h].map {
                 UvMap::Affine { .. } => 1,
-                UvMap::Projected | UvMap::Spline(_) => 16,
+                UvMap::Projected | UvMap::Spline(_) | UvMap::Rational(_) => 16,
             };
             let pl = hs[h].polyline(surface, n);
             for (k, &p) in pl[..pl.len() - 1].iter().enumerate() {

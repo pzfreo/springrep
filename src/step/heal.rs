@@ -1674,14 +1674,22 @@ fn file_uv(pc: &PCurve, t: f64) -> Option<Vec2> {
     match pc {
         PCurve::Affine { origin, dir } => Some(*origin + *dir * t),
         PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, t)),
+        PCurve::Rational { uv } => Some(crate::topo::pcurve::nurbs_uv(uv, t)),
         PCurve::Projected { .. } => None,
     }
 }
 
 /// An upper bound on the distance to this face from a point of the file
-/// curve, ignoring any pcurve index listed in `dropped`. An extrapolated image
+/// curve over `r`, ignoring any pcurve index listed in `dropped`. An extrapolated image
 /// is not a point of the bounded patch.
-fn file_distance(raw: &Raw, e: usize, f: usize, t: f64, dropped: &[usize]) -> Option<f64> {
+fn file_distance(
+    raw: &Raw,
+    e: usize,
+    f: usize,
+    r: (f64, f64),
+    t: f64,
+    dropped: &[usize],
+) -> Option<f64> {
     let face = &raw.faces[f];
     let Surface::Nurbs(n) = &face.surface else {
         return None;
@@ -1691,39 +1699,60 @@ fn file_distance(raw: &Raw, e: usize, f: usize, t: f64, dropped: &[usize]) -> Op
     let given = raw.pcurves.get(&edge.id)?;
     let ((u0, u1), (v0, v1)) = n.domain();
     let p = edge.curve.eval(t);
+    let r_span = r.1 - r.0;
+    let eval_dist = |uv: Vec2| {
+        let u = if n.u_period().is_some() {
+            uv.x
+        } else {
+            uv.x.clamp(u0, u1)
+        };
+        let v = if n.v_period().is_some() {
+            uv.y
+        } else {
+            uv.y.clamp(v0, v1)
+        };
+        n.eval(u, v).dist(p)
+    };
     given
         .iter()
         .enumerate()
         .filter(|(idx, (key, _))| key == id && !dropped.contains(idx))
-        .filter_map(|(_, (_, pc))| file_uv(pc, t))
-        .map(|uv| {
-            let u = if n.u_period().is_some() {
-                uv.x
-            } else {
-                uv.x.clamp(u0, u1)
+        .filter_map(|(_, (_, pc))| {
+            let mut best = file_uv(pc, t).map(eval_dist);
+            let dom = match pc {
+                PCurve::Spline { uv } => Some(uv.domain()),
+                PCurve::Rational { uv } => Some(uv.domain()),
+                _ => None,
             };
-            let v = if n.v_period().is_some() {
-                uv.y
-            } else {
-                uv.y.clamp(v0, v1)
-            };
-            n.eval(u, v).dist(p)
+            if let Some((s0, s1)) = dom
+                && r_span.abs() > 1e-12
+                && (s1 - s0).abs() > 1e-12
+            {
+                let frac = (t - r.0) / r_span;
+                for s in [s0 + frac * (s1 - s0), s1 - frac * (s1 - s0)] {
+                    if let Some(d) = file_uv(pc, s).map(eval_dist) {
+                        best = Some(best.map_or(d, |b| b.min(d)));
+                    }
+                }
+            }
+            best
         })
         .min_by(f64::total_cmp)
 }
 
-/// How far the pcurves the file gives edge `e` on the spline surfaces of `faces` leave its curve
-/// over `r`, the surface at each pcurve's point against the curve's at the same parameter, as
-/// the file pairs them: returns the largest gap among pcurves kept (within `stated` and not
-/// `too_wide`), together with the indices of pcurves within `stated` that are `too_wide` and
-/// therefore dropped so the builder projects the 3-D curve onto those faces instead. A pcurve the
-/// file gives further off than `stated` is no account of the edge's place, and the edge is placed
-/// without it.
+/// How far the pcurves the file gives edge `e` on the surfaces of `faces` leave its curve over
+/// `r`, the surface at each pcurve's point against the curve's at the same parameter, as the file
+/// pairs them: returns the largest gap among pcurves kept (within `stated` and not `too_wide`),
+/// together with the indices of pcurves within `stated` that are `too_wide` and therefore dropped
+/// so the builder projects the 3-D curve onto those faces instead. A pcurve the file gives further
+/// off than `stated` is no account of the edge's place, and the edge is placed without it.
 ///
 /// Near a fold of a spline, where its map nearly drops rank, the surface passes within a fraction
 /// of a tolerance of a point at parameters far apart along the map's kernel, and the nearest one
 /// is no function of the point: a projection there lands on either. The file's pcurve says which,
-/// to the file's own accuracy, and the edge's tolerance taken from it lets the read keep it.
+/// to the file's own accuracy, and the edge's tolerance taken from it lets the read keep it. On
+/// non-`Nurbs` surfaces, `PCurve::Rational` variants are checked through `step_pcurve_variants` so
+/// sub-uncertainty rational pcurves on analytic/swept/revolved faces keep their edge tolerance.
 fn pcurve_gaps(
     raw: &Raw,
     e: usize,
@@ -1745,20 +1774,38 @@ fn pcurve_gaps(
         let mut over_stated = false;
         for &f in faces {
             let face = &raw.faces[f];
-            if !matches!(face.surface, Surface::Nurbs(_)) {
-                continue;
-            }
             if raw.surface_ids.get(&face.id) != Some(id) {
                 continue;
             }
-            let gap = ts
-                .iter()
-                .map(|&t| {
-                    file_uv(pc, t).map_or(f64::INFINITY, |uv| {
-                        face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+            let variants = super::topology::step_pcurve_variants(&face.surface, pc, raw.units);
+            if variants.is_empty() {
+                continue;
+            }
+            let measure_gap = |cand: &PCurve| {
+                ts.iter()
+                    .map(|&t| {
+                        file_uv(cand, t).map_or(f64::INFINITY, |uv| {
+                            face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+                        })
                     })
-                })
-                .fold(0.0, f64::max);
+                    .fold(0.0, f64::max)
+            };
+            let mut gap = f64::INFINITY;
+            for variant in &variants {
+                gap = gap.min(measure_gap(variant));
+                if gap > tol::LINEAR {
+                    for rev in [false, true] {
+                        if let Some(remapped) =
+                            super::topology::remap_pcurve_domain(variant, r.0, r.1, rev)
+                        {
+                            gap = gap.min(measure_gap(&remapped));
+                        }
+                    }
+                }
+                if gap <= tol::LINEAR {
+                    break;
+                }
+            }
             if gap <= stated {
                 pc_worst = Some(pc_worst.map_or(gap, |w| w.max(gap)));
             } else {
@@ -2053,7 +2100,7 @@ fn sub_edge_gap(
         .iter()
         .map(|&f| {
             curve_gap_with(&edge.curve, sub, &raw.faces[f].surface, |t| {
-                file_distance(raw, e, f, t, dropped_for_e).unwrap_or(f64::INFINITY)
+                file_distance(raw, e, f, sub, t, dropped_for_e).unwrap_or(f64::INFINITY)
             })
         })
         .fold(0.0, f64::max);
@@ -2372,7 +2419,7 @@ pub(super) fn tolerate(
             .iter()
             .map(|&f| {
                 curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
-                    file_distance(raw, e, f, t, &dropped).unwrap_or(f64::INFINITY)
+                    file_distance(raw, e, f, r, t, &dropped).unwrap_or(f64::INFINITY)
                 })
             })
             .fold(0.0, f64::max);

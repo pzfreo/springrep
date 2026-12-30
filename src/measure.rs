@@ -1378,6 +1378,10 @@ fn coedge_integral<const K: usize>(
         match &coedge.pcurve {
             PCurve::Affine { origin, dir } => (*origin + *dir * t, *dir),
             PCurve::Spline { uv } => (spline_uv(uv, t), spline_rate(uv, t)),
+            PCurve::Rational { uv } => (
+                crate::topo::pcurve::nurbs_uv(uv, t),
+                crate::topo::pcurve::nurbs_rate(uv, t),
+            ),
             PCurve::Projected { .. } => {
                 let curve = edge.curve.as_ref().expect("projected pcurves have curves");
                 let (p, dp) = curve.d1(t);
@@ -1413,6 +1417,9 @@ fn coedge_integral<const K: usize>(
         cuts.extend(c.breakpoints(t0, t1));
     }
     if let PCurve::Spline { uv } = &coedge.pcurve {
+        cuts.extend(uv.breakpoints(t0, t1));
+        cuts.sort_by(f64::total_cmp);
+    } else if let PCurve::Rational { uv } = &coedge.pcurve {
         cuts.extend(uv.breakpoints(t0, t1));
         cuts.sort_by(f64::total_cmp);
     }
@@ -1649,7 +1656,10 @@ fn coedge_integral<const K: usize>(
                 return Some((at, surface.project_near(q, at)));
             }
             let at = match (iso, &coedge.pcurve) {
-                (None, _) | (_, PCurve::Affine { .. } | PCurve::Spline { .. }) => uv_and_rate(t).0,
+                (None, _)
+                | (_, PCurve::Affine { .. } | PCurve::Spline { .. } | PCurve::Rational { .. }) => {
+                    uv_and_rate(t).0
+                }
                 (Some(_), PCurve::Projected { .. }) => {
                     if (t == t0) != coedge.reversed {
                         table[0]
@@ -1664,7 +1674,8 @@ fn coedge_integral<const K: usize>(
             if d.x.abs() <= near && d.y.abs() <= near {
                 return Some((at, foot));
             }
-            if let (Surface::Nurbs(n), PCurve::Spline { .. }) = (surface, &coedge.pcurve)
+            if let (Surface::Nurbs(n), PCurve::Spline { .. } | PCurve::Rational { .. }) =
+                (surface, &coedge.pcurve)
                 && short_step(n, at, foot, q)
             {
                 return Some((at, foot));

@@ -1,7 +1,7 @@
 use std::f64::consts::TAU;
 
 use crate::{
-    geom::{BSpline, Curve, FirstForm, QUARTERS, Surface},
+    geom::{BSpline, Curve, FirstForm, NurbsCurve, QUARTERS, Surface},
     math::{Point3, Vec2, Vec3},
     numeric::solve2,
     tol,
@@ -20,6 +20,8 @@ pub enum PCurve {
     /// whose parameters are known along it, as a swept sheet's own, where projection lands on
     /// the wrong foot because the surface's map is nearly singular.
     Spline { uv: BSpline },
+    /// `uv` read off a rational B-spline in `t` whose control points lie in the plane `z = 0`.
+    Rational { uv: Box<NurbsCurve> },
 }
 
 impl PCurve {
@@ -33,6 +35,9 @@ impl PCurve {
             PCurve::Projected { seed } => PCurve::Projected { seed: f(*seed) },
             PCurve::Spline { uv } => PCurve::Spline {
                 uv: map_spline(uv, f),
+            },
+            PCurve::Rational { uv } => PCurve::Rational {
+                uv: Box::new(map_nurbs(uv, f)),
             },
         }
     }
@@ -67,6 +72,49 @@ pub(crate) fn spline_uv(s: &BSpline, t: f64) -> Vec2 {
 /// The rate of a [`PCurve::Spline`]'s spline at `t`.
 pub(crate) fn spline_rate(s: &BSpline, t: f64) -> Vec2 {
     let d = s.eval_ders(t, 1)[1];
+    Vec2::new(d.x, d.y)
+}
+
+/// `s` with its control points mapped by `f`, an affine map of the parameter plane.
+pub(crate) fn map_nurbs(s: &NurbsCurve, f: &dyn Fn(Vec2) -> Vec2) -> NurbsCurve {
+    let ctrl = s
+        .control_points()
+        .iter()
+        .map(|p| {
+            let q = f(Vec2::new(p.x, p.y));
+            Vec3::new(q.x, q.y, 0.0)
+        })
+        .collect();
+    NurbsCurve::new(
+        s.degree(),
+        s.knots().to_vec(),
+        ctrl,
+        s.weights().map(<[f64]>::to_vec),
+    )
+    .expect("the same knots, degree, and weights")
+}
+
+/// `s` in the parameter `k·t`, for an edge whose parameter is scaled by `k > 0`.
+pub(crate) fn stretch_nurbs(s: &NurbsCurve, k: f64) -> NurbsCurve {
+    let knots = s.knots().iter().map(|x| x * k).collect();
+    NurbsCurve::new(
+        s.degree(),
+        knots,
+        s.control_points().to_vec(),
+        s.weights().map(<[f64]>::to_vec),
+    )
+    .expect("knots scaled by k > 0")
+}
+
+/// The parameter-plane point of a [`PCurve::Rational`]'s curve at `t`.
+pub(crate) fn nurbs_uv(s: &NurbsCurve, t: f64) -> Vec2 {
+    let p = s.eval(t);
+    Vec2::new(p.x, p.y)
+}
+
+/// The rate of a [`PCurve::Rational`]'s curve at `t`.
+pub(crate) fn nurbs_rate(s: &NurbsCurve, t: f64) -> Vec2 {
+    let (_, d) = s.d1(t);
     Vec2::new(d.x, d.y)
 }
 

@@ -818,6 +818,20 @@ fn net_over_face(
     n: &crate::geom::NurbsSurface,
     form: &FaceForm,
 ) -> Option<Rebased> {
+    // Keep the original knot domain on faces carrying local tolerances so downstream readers
+    // never clip or fail to project tolerant boundary edges against a zero-margin knot boundary.
+    let face_tolerant = b.face(f).loops.iter().any(|&lp| {
+        b.lp(lp).coedges.iter().any(|&c| {
+            let e = b.coedge(c).edge;
+            let ed = b.edge(e);
+            b.edge_tolerance(e) > tol::LINEAR
+                || b.vertex_tolerance(ed.start) > tol::LINEAR
+                || b.vertex_tolerance(ed.end) > tol::LINEAR
+        })
+    });
+    if face_tolerant {
+        return None;
+    }
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for &lp in &b.face(f).loops {
         for &c in &b.lp(lp).coedges {
@@ -921,7 +935,14 @@ fn fold_cuts(b: &Brep, c: CoedgeId, form: &FaceForm) -> Vec<f64> {
     let Surface::Nurbs(n) = &face.surface else {
         return Vec::new();
     };
-    if ended(&face.surface) != (None, None) || b.edge(b.coedge(c).edge).is_degenerate() {
+    let e = b.coedge(c).edge;
+    let ed = b.edge(e);
+    if ended(&face.surface) != (None, None)
+        || ed.is_degenerate()
+        || b.edge_tolerance(e) > tol::LINEAR
+        || b.vertex_tolerance(ed.start) > tol::LINEAR
+        || b.vertex_tolerance(ed.end) > tol::LINEAR
+    {
         return Vec::new();
     }
     let Some(c2 @ (Curve2::Line { .. } | Curve2::Spline { .. })) = form.pcurve(b, c) else {
@@ -2436,16 +2457,24 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         });
     }
     if let PCurve::Spline { uv } = &co.pcurve {
-        return Some(Curve2::Spline {
-            degree: uv.degree(),
-            knots: uv.knots().to_vec(),
-            ctrl: uv
-                .control_points()
-                .iter()
-                .map(|p| placed(Vec2::new(p.x, p.y)))
-                .collect(),
-            weights: None,
-        });
+        return Some(trim_pcurve_spline(
+            uv.degree(),
+            uv.knots(),
+            uv.control_points(),
+            None,
+            edge.range,
+            placed,
+        ));
+    }
+    if let PCurve::Rational { uv } = &co.pcurve {
+        return Some(trim_pcurve_spline(
+            uv.degree(),
+            uv.knots(),
+            uv.control_points(),
+            uv.weights(),
+            edge.range,
+            placed,
+        ));
     }
     if let Surface::Plane(pl) = s {
         let local = |p: Point3| {
@@ -2525,13 +2554,43 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
     }
     let edge_tol = b.edge_tolerance(co.edge);
     let fit_budget = fit_budget_for(edge_tol);
-    let off = |t: f64, uv: Vec2| surface_off_curve(s, curve.eval(t), uv, edge_tol, fit_budget);
+    let (delta0, delta1, shift0, shift1) =
+        tolerant_uv_anchors(b, c, s, curve, edge.range, &sampled, edge_tol, fit_budget);
+    let anchored = delta0 != Vec2::ZERO || delta1 != Vec2::ZERO;
+    let span = (t1 - t0).abs().max(1e-30);
+    let sampled_anchored = |ts: &[f64]| {
+        let mut uvs = sampled(ts);
+        if !anchored {
+            return uvs;
+        }
+        for (&t, uv) in ts.iter().zip(&mut uvs) {
+            let alpha = ((t - t0) / span).clamp(0.0, 1.0);
+            let w0 = (1.0 - 5.0 * alpha).max(0.0);
+            let w1 = (5.0 * alpha - 4.0).max(0.0);
+            *uv = *uv + delta0 * (w0 * w0) + delta1 * (w1 * w1);
+        }
+        uvs
+    };
+    let off = |t: f64, uv: Vec2| {
+        let d = surface_off_curve(s, curve.eval(t), uv, edge_tol, fit_budget);
+        if !anchored {
+            return d;
+        }
+        let alpha = ((t - t0) / span).clamp(0.0, 1.0);
+        let w0 = (1.0 - 5.0 * alpha).max(0.0);
+        let w1 = (5.0 * alpha - 4.0).max(0.0);
+        let end_slack = shift0 * w0 * w0 + shift1 * w1 * w1;
+        (d - end_slack).max(0.0)
+    };
     let between = |uvs: &[Vec2]| {
+        if anchored {
+            return None;
+        }
         let start = if co.reversed { uvs.last() } else { uvs.first() };
         let put = b.uv_between(c, *start?)?;
         Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
     };
-    let fit = fitted((t0, t1), sampled, between, off, fit_budget)?;
+    let fit = fitted((t0, t1), sampled_anchored, between, off, fit_budget)?;
     Some(Curve2::Spline {
         degree: fit.degree(),
         knots: fit.knots().to_vec(),
@@ -2542,6 +2601,49 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             .collect(),
         weights: None,
     })
+}
+
+/// Trims a 2-D polynomial or rational B-spline pcurve to its edge's parameter range `(r0, r1)`
+/// using exact knot insertion so the written `PCURVE` matches the written `EDGE_CURVE`'s domain.
+fn trim_pcurve_spline(
+    degree: usize,
+    knots: &[f64],
+    ctrl: &[Point3],
+    weights: Option<&[f64]>,
+    range: (f64, f64),
+    placed: impl Fn(Vec2) -> Vec2,
+) -> Curve2 {
+    let (a, b) = (knots[degree], knots[knots.len() - 1 - degree]);
+    let slack = 1e-12 * (b - a).abs().max(1.0);
+    let snap = |t: f64| {
+        let t = t.clamp(a, b);
+        knots
+            .iter()
+            .copied()
+            .find(|k| (k - t).abs() <= slack)
+            .unwrap_or(t)
+    };
+    let (t0, t1) = (snap(range.0), snap(range.1));
+    if (t0 <= a && t1 >= b) || t0 >= t1 {
+        return Curve2::Spline {
+            degree,
+            knots: knots.to_vec(),
+            ctrl: ctrl.iter().map(|p| placed(Vec2::new(p.x, p.y))).collect(),
+            weights: weights.map(<[f64]>::to_vec),
+        };
+    }
+    let rational = weights.is_some();
+    let row = homogeneous(ctrl, weights);
+    let (out_knots, pts) = crate::geom::spline_piece(degree, knots, &row, (t0, t1));
+    Curve2::Spline {
+        degree,
+        knots: out_knots,
+        ctrl: cartesian(&pts)
+            .into_iter()
+            .map(|p| placed(Vec2::new(p.x, p.y)))
+            .collect(),
+        weights: rational.then(|| pts.iter().map(|q| q[3]).collect()),
+    }
 }
 
 /// Fit budget for a pcurve on an edge with local tolerance `edge_tol`.
@@ -2565,10 +2667,120 @@ fn surface_off_curve(s: &Surface, p: Point3, uv: Vec2, edge_tol: f64, fit_budget
     }
     let foot_uv = s.project_near(p, uv);
     let foot_q = s.eval(foot_uv.x, foot_uv.y);
-    if !tol::within(foot_q.dist(p), edge_tol + fit_budget, p) {
+    let foot_to_p = foot_q.dist(p);
+    if !tol::within(foot_to_p, edge_tol + fit_budget, p) {
         return d;
     }
-    q.dist(foot_q)
+    let foot_d = q.dist(foot_q);
+    let excess = (d - foot_to_p).max(0.0);
+    foot_d.max(excess)
+}
+
+/// Smooth UV corner anchor deltas at `(t0, t1)` for a `PCurve::Projected` coedge carrying a local
+/// edge tolerance (`edge_tol > tol::LINEAR`), so consecutive written pcurves in a loop close
+/// cleanly at shared vertices without ever pulling an exact (`edge_tol <= tol::LINEAR`) neighbour
+/// edge off its 3-D curve.
+#[allow(clippy::too_many_arguments)]
+fn tolerant_uv_anchors(
+    b: &Brep,
+    c: CoedgeId,
+    s: &Surface,
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    sampled: &impl Fn(&[f64]) -> Vec<Vec2>,
+    edge_tol: f64,
+    fit_budget: f64,
+) -> (Vec2, Vec2, f64, f64) {
+    if edge_tol <= tol::LINEAR {
+        return (Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+    }
+    let co = b.coedge(c);
+    let edge = b.edge(co.edge);
+    let (vt0, vt1) = (b.vertex_tolerance(edge.start), b.vertex_tolerance(edge.end));
+    let ends = sampled(&[t0, t1]);
+    if ends.len() != 2 {
+        return (Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+    }
+    let cs = &b.lp(co.lp).coedges;
+    let Some(pos) = cs.iter().position(|&x| x == c) else {
+        return (Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+    };
+    let prev_co = cs[(pos + cs.len() - 1) % cs.len()];
+    let next_co = cs[(pos + 1) % cs.len()];
+    // `t0` is edge.start (loop start if !reversed, loop end if reversed); `t1` is edge.end.
+    let (nbr_t0, nbr_t0_at_end, nbr_t1, nbr_t1_at_end) = if co.reversed {
+        (next_co, false, prev_co, true)
+    } else {
+        (prev_co, true, next_co, false)
+    };
+    let whole = |d: f64, p: Option<f64>| p.map_or(0.0, |p| (d / p).round() * p);
+    let same_sheet = |a: Vec2, z: Vec2| {
+        let near = |d: f64, p: Option<f64>| p.is_none_or(|p| d.abs() < 0.25 * p);
+        if !near(a.x - z.x, s.u_period()) || !near(a.y - z.y, s.v_period()) {
+            return false;
+        }
+        if let Surface::Nurbs(n) = s {
+            let ((u0, u1), (v0, v1)) = n.domain();
+            if (a.x - z.x).abs() >= 0.25 * (u1 - u0) || (a.y - z.y).abs() >= 0.25 * (v1 - v0) {
+                return false;
+            }
+        }
+        true
+    };
+    let anchor_for = |raw_uv: Vec2, t: f64, v: VertexId, vt: f64, nbr: CoedgeId, nbr_end: bool| {
+        let tol_lim = vt.max(edge_tol);
+        let explicit = (nbr != c).then(|| {
+            let nco = b.coedge(nbr);
+            let ne = b.edge(nco.edge);
+            if ne.is_degenerate() {
+                return None;
+            }
+            let nt = if nco.reversed != nbr_end {
+                ne.range.1
+            } else {
+                ne.range.0
+            };
+            match &nco.pcurve {
+                PCurve::Affine { origin, dir } => Some(*origin + *dir * nt),
+                PCurve::Spline { uv } => Some(crate::topo::pcurve::spline_uv(uv, nt)),
+                PCurve::Rational { uv } => Some(crate::topo::pcurve::nurbs_uv(uv, nt)),
+                PCurve::Projected { .. } => None,
+            }
+        });
+        let cand = match explicit.flatten() {
+            Some(nuv) => {
+                let shift = Vec2::new(
+                    whole(raw_uv.x - nuv.x, s.u_period()),
+                    whole(raw_uv.y - nuv.y, s.v_period()),
+                );
+                nuv + shift
+            }
+            None if vt > tol::LINEAR => s.project_near(b.vertex(v).point, raw_uv),
+            None => return (Vec2::ZERO, 0.0),
+        };
+        if cand.dist(raw_uv) <= 1e-12
+            || !same_sheet(raw_uv, cand)
+            || crate::sew::face::gap_is_pole(s, raw_uv, cand)
+            || crate::sew::face::pole_free(s, raw_uv) != (false, false)
+            || crate::sew::face::pole_free(s, cand) != (false, false)
+        {
+            return (Vec2::ZERO, 0.0);
+        }
+        let carried = crate::check::carried(s, raw_uv, cand);
+        if carried > 2.0 * tol_lim {
+            return (Vec2::ZERO, 0.0);
+        }
+        let q = s.eval(cand.x, cand.y);
+        let pt = curve.eval(t);
+        if !tol::within(q.dist(pt), edge_tol + fit_budget, pt) {
+            return (Vec2::ZERO, 0.0);
+        }
+        let shift = q.dist(s.eval(raw_uv.x, raw_uv.y));
+        (cand - raw_uv, shift)
+    };
+    let (d0, s0) = anchor_for(ends[0], t0, edge.start, vt0, nbr_t0, nbr_t0_at_end);
+    let (d1, s1) = anchor_for(ends[1], t1, edge.end, vt1, nbr_t1, nbr_t1_at_end);
+    (d0, d1, s0, s1)
 }
 
 /// What puts no point between two others.

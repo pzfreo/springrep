@@ -9419,3 +9419,419 @@ fn tolerant_curved_edge_keeps_its_pcurve_on_step_write() {
         measure::volume(&combined)
     );
 }
+
+#[test]
+fn rational_2d_pcurve_on_plane_intersection_curve_and_reparam_roundtrips() {
+    // 10x10x10 cube whose top face is a bilinear B_SPLINE_SURFACE_WITH_KNOTS (u,v in [0,1]).
+    // - Edge #98 (front top, LINE over t in [0, 10]) uses INTERSECTION_CURVE with:
+    //   * a 2D RATIONAL_B_SPLINE_CURVE on the bilinear NURBS top (#50) whose knot domain is
+    //     [0, 1] (affinely reparameterized relative to the 3D LINE's [0, 10]!), AND
+    //   * a 2D RATIONAL_B_SPLINE_CURVE on the analytic PLANE front (#43) whose knot domain is
+    //     [0, 1] (testing both non-Nurbs PCurve::Rational AND INTERSECTION_CURVE in pcurves_of!).
+    // - Edge #99 (right top, 3D RATIONAL_B_SPLINE_CURVE on [0, 1]) has a 2D RATIONAL_B_SPLINE_CURVE
+    //   on #50 with knot domain [0, 1] inside a multi-item DEFINITIONAL_REPRESENTATION.
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('rational analytic intersection reparam'),'2;1');
+FILE_NAME('rat_analytic.step','2026-01-01T00:00:00',(''),(''),'external-cad','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));
+#3=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());
+#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-4),#1,'distance_accuracy_value','');
+#5=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3)) REPRESENTATION_CONTEXT('',''));
+#6=(GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=CARTESIAN_POINT('',(10.,0.,0.));
+#12=CARTESIAN_POINT('',(10.,10.,0.));
+#13=CARTESIAN_POINT('',(0.,10.,0.));
+#14=CARTESIAN_POINT('',(0.,0.,10.));
+#15=CARTESIAN_POINT('',(10.,0.,10.));
+#16=CARTESIAN_POINT('',(10.,10.,10.));
+#17=CARTESIAN_POINT('',(0.,10.,10.));
+#18=CARTESIAN_POINT('',(10.,5.,10.));
+#19=CARTESIAN_POINT('',(5.,0.,10.));
+#20=VERTEX_POINT('',#10);
+#21=VERTEX_POINT('',#11);
+#22=VERTEX_POINT('',#12);
+#23=VERTEX_POINT('',#13);
+#24=VERTEX_POINT('',#14);
+#25=VERTEX_POINT('',#15);
+#26=VERTEX_POINT('',#16);
+#27=VERTEX_POINT('',#17);
+#30=DIRECTION('',(1.,0.,0.));
+#31=DIRECTION('',(0.,1.,0.));
+#32=DIRECTION('',(0.,0.,1.));
+#33=DIRECTION('',(-1.,0.,0.));
+#34=DIRECTION('',(0.,-1.,0.));
+#35=DIRECTION('',(0.,0.,-1.));
+#40=AXIS2_PLACEMENT_3D('',#10,#35,#30);
+#41=PLANE('',#40);
+#42=AXIS2_PLACEMENT_3D('',#10,#34,#30);
+#43=PLANE('',#42);
+#44=AXIS2_PLACEMENT_3D('',#11,#30,#31);
+#45=PLANE('',#44);
+#46=AXIS2_PLACEMENT_3D('',#13,#31,#33);
+#47=PLANE('',#46);
+#48=AXIS2_PLACEMENT_3D('',#10,#33,#34);
+#49=PLANE('',#48);
+#50=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#14,#17),(#15,#16)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#60=VECTOR('',#30,1.);
+#61=VECTOR('',#31,1.);
+#62=VECTOR('',#32,1.);
+#63=VECTOR('',#33,1.);
+#64=VECTOR('',#34,1.);
+#70=LINE('',#10,#60);
+#71=LINE('',#11,#61);
+#72=LINE('',#12,#63);
+#73=LINE('',#13,#64);
+#74=LINE('',#10,#62);
+#75=LINE('',#11,#62);
+#76=LINE('',#12,#62);
+#77=LINE('',#13,#62);
+#78=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#14,#19,#15),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,10.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,2.,1.)) REPRESENTATION_ITEM(''));
+#79=LINE('',#16,#63);
+#80=LINE('',#17,#64);
+#81=CARTESIAN_POINT('',(0.,0.));
+#82=CARTESIAN_POINT('',(0.5,0.));
+#83=CARTESIAN_POINT('',(1.,0.));
+#84=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#81,#82,#83),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,2.,1.)) REPRESENTATION_ITEM(''));
+#85=DEFINITIONAL_REPRESENTATION('',(#84),#6);
+#86=PCURVE('',#50,#85);
+#201=CARTESIAN_POINT('',(10.,10.));
+#202=CARTESIAN_POINT('',(5.,10.));
+#203=CARTESIAN_POINT('',(0.,10.));
+#204=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#201,#202,#203),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,2.,1.)) REPRESENTATION_ITEM(''));
+#205=DEFINITIONAL_REPRESENTATION('',(#204),#6);
+#206=PCURVE('',#43,#205);
+#88=INTERSECTION_CURVE('',#78,(#86,#206),.CURVE_3D.);
+#210=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#15,#18,#16),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,2.,1.)) REPRESENTATION_ITEM(''));
+#211=CARTESIAN_POINT('',(1.,0.));
+#212=CARTESIAN_POINT('',(1.,0.5));
+#213=CARTESIAN_POINT('',(1.,1.));
+#214=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#211,#212,#213),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,2.,1.)) REPRESENTATION_ITEM(''));
+#215=DEFINITIONAL_REPRESENTATION('',(#211,#214),#6);
+#216=PCURVE('',#50,#215);
+#217=SURFACE_CURVE('',#210,(#216),.CURVE_3D.);
+#90=EDGE_CURVE('',#20,#21,#70,.T.);
+#91=EDGE_CURVE('',#21,#22,#71,.T.);
+#92=EDGE_CURVE('',#22,#23,#72,.T.);
+#93=EDGE_CURVE('',#23,#20,#73,.T.);
+#94=EDGE_CURVE('',#20,#24,#74,.T.);
+#95=EDGE_CURVE('',#21,#25,#75,.T.);
+#96=EDGE_CURVE('',#22,#26,#76,.T.);
+#97=EDGE_CURVE('',#23,#27,#77,.T.);
+#98=EDGE_CURVE('',#24,#25,#88,.T.);
+#99=EDGE_CURVE('',#25,#26,#217,.T.);
+#100=EDGE_CURVE('',#26,#27,#79,.T.);
+#101=EDGE_CURVE('',#27,#24,#80,.T.);
+#110=ORIENTED_EDGE('',*,*,#93,.F.);
+#111=ORIENTED_EDGE('',*,*,#92,.F.);
+#112=ORIENTED_EDGE('',*,*,#91,.F.);
+#113=ORIENTED_EDGE('',*,*,#90,.F.);
+#114=EDGE_LOOP('',(#110,#111,#112,#113));
+#115=FACE_OUTER_BOUND('',#114,.T.);
+#116=ADVANCED_FACE('bot',(#115),#41,.T.);
+#120=ORIENTED_EDGE('',*,*,#90,.T.);
+#121=ORIENTED_EDGE('',*,*,#95,.T.);
+#122=ORIENTED_EDGE('',*,*,#98,.F.);
+#123=ORIENTED_EDGE('',*,*,#94,.F.);
+#124=EDGE_LOOP('',(#120,#121,#122,#123));
+#125=FACE_OUTER_BOUND('',#124,.T.);
+#126=ADVANCED_FACE('front',(#125),#43,.T.);
+#130=ORIENTED_EDGE('',*,*,#91,.T.);
+#131=ORIENTED_EDGE('',*,*,#96,.T.);
+#132=ORIENTED_EDGE('',*,*,#99,.F.);
+#133=ORIENTED_EDGE('',*,*,#95,.F.);
+#134=EDGE_LOOP('',(#130,#131,#132,#133));
+#135=FACE_OUTER_BOUND('',#134,.T.);
+#136=ADVANCED_FACE('right',(#135),#45,.T.);
+#140=ORIENTED_EDGE('',*,*,#92,.T.);
+#141=ORIENTED_EDGE('',*,*,#97,.T.);
+#142=ORIENTED_EDGE('',*,*,#100,.F.);
+#143=ORIENTED_EDGE('',*,*,#96,.F.);
+#144=EDGE_LOOP('',(#140,#141,#142,#143));
+#145=FACE_OUTER_BOUND('',#144,.T.);
+#146=ADVANCED_FACE('back',(#145),#47,.T.);
+#150=ORIENTED_EDGE('',*,*,#93,.T.);
+#151=ORIENTED_EDGE('',*,*,#94,.T.);
+#152=ORIENTED_EDGE('',*,*,#101,.F.);
+#153=ORIENTED_EDGE('',*,*,#97,.F.);
+#154=EDGE_LOOP('',(#150,#151,#152,#153));
+#155=FACE_OUTER_BOUND('',#154,.T.);
+#156=ADVANCED_FACE('left',(#155),#49,.T.);
+#160=ORIENTED_EDGE('',*,*,#98,.T.);
+#161=ORIENTED_EDGE('',*,*,#99,.T.);
+#162=ORIENTED_EDGE('',*,*,#100,.T.);
+#163=ORIENTED_EDGE('',*,*,#101,.T.);
+#164=EDGE_LOOP('',(#160,#161,#162,#163));
+#165=FACE_OUTER_BOUND('',#164,.T.);
+#166=ADVANCED_FACE('top',(#165),#50,.T.);
+#170=CLOSED_SHELL('',(#116,#126,#136,#146,#156,#166));
+#171=MANIFOLD_SOLID_BREP('rat_analytic',#170);
+#172=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#171),#5);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let b = super::read_part(step.as_bytes(), "rat").expect("read rational analytic STEP");
+    assert_eq!(check::check(&b), []);
+    let rat_pcurves = b
+        .coedge_ids()
+        .filter(|&c| matches!(b.coedge(c).pcurve, crate::topo::PCurve::Rational { .. }))
+        .count();
+    assert_eq!(
+        rat_pcurves, 3,
+        "expected all 3 2D rational pcurves kept (NURBS reparam, Plane INTERSECTION_CURVE, multi-item DEF_REP), got {rat_pcurves}"
+    );
+    let out = write(&b, "rat_rt").expect("write rational STEP");
+    let out_rat = out.matches("RATIONAL_B_SPLINE_CURVE(").count();
+    // 2 3D rational edges (#78, #210) + 3 explicit 2D rational pcurves (#84, #204, #214)
+    // + 1 plane-projected 2D rational pcurve on the right plane for #210 = 6.
+    assert_eq!(
+        out_rat, 6,
+        "expected exactly 6 RATIONAL_B_SPLINE_CURVE entities on write, got {out_rat}"
+    );
+    let rt = super::read_part(out.as_bytes(), "rat_rt").expect("re-import written STEP");
+    assert_eq!(check::check(&rt), []);
+    assert!((measure::volume(&rt) - 1000.0).abs() < 1e-6);
+}
+
+#[test]
+fn sub_uncertainty_rational_pcurve_on_cylinder_with_trimmed_curve_survives_exact_3d_read() {
+    // Closed cylinder (r = 10, h = 10) with exact 3D curves (0 mm error to all surfaces) and
+    // stated uncertainty 1e-4 mm. One meridian edge has a 3D rational B-spline on [0, 10] with
+    // weights (1, 2, 1) and a TRIMMED_CURVE-wrapped SURFACE_CURVE whose 2D PCURVE (also wrapped
+    // in TRIMMED_CURVE) on the CYLINDRICAL_SURFACE is a [0, 1] rational B-spline with weights
+    // (2, 4, 2) and a 2e-6 mm midpoint circumferential residual (above tol::LINEAR = 1e-7 mm,
+    // within stated = 1e-4 mm). This exercises:
+    // - TRIMMED_CURVE unwrapping in pcurves_of and curve_2d
+    // - topology::built falling through from exact() to tolerant(&file) when exact() drops a
+    //   sub-uncertainty PCurve::Rational despite exact 3D geometry
+    // - heal::pcurve_gaps measuring step_pcurve_variants + remap_pcurve_domain on Surface::Cylinder
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('sub-uncertainty analytic rational pcurve'),'2;1');
+FILE_NAME('cyl_rat.step','2026-01-01T00:00:00',(''),(''),'','external','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#3=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));
+#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-4),#1,'tol','');
+#5=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('3D',''));
+#6=(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=CARTESIAN_POINT('',(0.,0.,10.));
+#12=DIRECTION('',(0.,0.,1.));
+#13=DIRECTION('',(1.,0.,0.));
+#14=DIRECTION('',(0.,0.,-1.));
+#15=AXIS2_PLACEMENT_3D('',#10,#12,#13);
+#16=AXIS2_PLACEMENT_3D('',#11,#12,#13);
+#17=AXIS2_PLACEMENT_3D('',#10,#14,#13);
+#20=CARTESIAN_POINT('',(10.,0.,0.));
+#21=CARTESIAN_POINT('',(10.,0.,10.));
+#22=VERTEX_POINT('',#20);
+#23=VERTEX_POINT('',#21);
+#30=CYLINDRICAL_SURFACE('',#15,10.);
+#31=PLANE('',#17);
+#32=PLANE('',#16);
+#40=CIRCLE('',#15,10.);
+#41=CIRCLE('',#16,10.);
+#42=CARTESIAN_POINT('',(10.,0.,5.));
+#43=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#20,#42,#21),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,10.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,2.,1.))REPRESENTATION_ITEM(''));
+#50=CARTESIAN_POINT('',(0.,0.));
+#51=CARTESIAN_POINT('',(6.E-7,5.));
+#52=CARTESIAN_POINT('',(0.,10.));
+#53=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#50,#51,#52),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((2.,4.,2.))REPRESENTATION_ITEM(''));
+#54=TRIMMED_CURVE('',#53,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);
+#55=DEFINITIONAL_REPRESENTATION('',(#54),#6);
+#56=PCURVE('',#30,#55);
+#57=SURFACE_CURVE('',#43,(#56),.PCURVE_S1.);
+#58=TRIMMED_CURVE('',#57,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);
+#60=EDGE_CURVE('',#22,#22,#40,.T.);
+#61=EDGE_CURVE('',#23,#23,#41,.T.);
+#62=EDGE_CURVE('',#22,#23,#58,.T.);
+#70=ORIENTED_EDGE('',*,*,#60,.T.);
+#71=ORIENTED_EDGE('',*,*,#62,.T.);
+#72=ORIENTED_EDGE('',*,*,#61,.F.);
+#73=ORIENTED_EDGE('',*,*,#62,.F.);
+#74=EDGE_LOOP('',(#70,#71,#72,#73));
+#75=FACE_OUTER_BOUND('',#74,.T.);
+#76=ADVANCED_FACE('cyl',(#75),#30,.T.);
+#80=ORIENTED_EDGE('',*,*,#60,.F.);
+#81=EDGE_LOOP('',(#80));
+#82=FACE_OUTER_BOUND('',#81,.T.);
+#83=ADVANCED_FACE('bot',(#82),#31,.T.);
+#84=ORIENTED_EDGE('',*,*,#61,.T.);
+#85=EDGE_LOOP('',(#84));
+#86=FACE_OUTER_BOUND('',#85,.T.);
+#87=ADVANCED_FACE('top',(#86),#32,.T.);
+#90=CLOSED_SHELL('',(#76,#83,#87));
+#91=MANIFOLD_SOLID_BREP('cyl_rat',#90);
+#92=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#91),#5);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let b = super::read_part(step.as_bytes(), "cyl_rat").expect("read cylindrical rational STEP");
+    assert_eq!(check::check(&b), []);
+    let rat_pcurves = b
+        .coedge_ids()
+        .filter(|&c| matches!(b.coedge(c).pcurve, crate::topo::PCurve::Rational { .. }))
+        .count();
+    assert_eq!(
+        rat_pcurves, 2,
+        "expected both seam uses of sub-uncertainty PCurve::Rational on CYLINDRICAL_SURFACE to survive, got {rat_pcurves}"
+    );
+    let out = write(&b, "cyl_rat_out").expect("write cylindrical rational STEP");
+    assert_eq!(
+        out.matches("RATIONAL_B_SPLINE_CURVE((2.,4.,2.))").count()
+            + out
+                .matches("RATIONAL_B_SPLINE_CURVE((2.0,4.0,2.0))")
+                .count(),
+        2,
+        "expected 2D rational pcurve with (2,4,2) weights on both seam coedges of CYLINDRICAL_SURFACE:\n{out}"
+    );
+    assert_eq!(
+        out.matches("RATIONAL_B_SPLINE_CURVE(").count(),
+        3,
+        "expected 1 3D + 2 2D RATIONAL_B_SPLINE_CURVE entities on write:\n{out}"
+    );
+    let rt = super::read_part(out.as_bytes(), "cyl_rat_rt").expect("re-import written STEP");
+    assert_eq!(check::check(&rt), []);
+    let expected_vol = std::f64::consts::PI * 100.0 * 10.0;
+    assert!((measure::volume(&rt) - expected_vol).abs() < 1e-4);
+}
+
+#[test]
+fn tolerant_nurbs_face_with_vertex_gap_roundtrips_through_step_write_and_reimport() {
+    // Curved NURBS roof + cylindrical boss where one intersection edge is shifted by 2e-5 mm
+    // (3e-5 mm local edge/vertex tolerance) while an adjacent NURBS face edge remains exact
+    // (tol::LINEAR). Verifies that STEP write anchors tolerant pcurve endpoints consistently,
+    // preserves the tolerant NURBS knot domain, emits all PCURVEs, and re-imports cleanly with
+    // zero check issues and watertight triangulation.
+    let u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let v = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let heights = [
+        vec![20.0, 22.0, 20.0],
+        vec![23.0, 26.0, 23.0],
+        vec![20.0, 22.0, 20.0],
+    ];
+    let slab =
+        crate::primitive::slab(&Frame::WORLD, [40.0, 30.0], (&u, &v), &heights, "roof").unwrap();
+    let boss_frame = Frame::new(Point3::new(20.0, 15.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+    let boss = crate::primitive::cylinder(&boss_frame, 6.0, 32.0, "boss").unwrap();
+    let combined = crate::boolean::union(&slab, &boss).unwrap();
+
+    let roof_face = combined
+        .face_ids()
+        .find(|&f| matches!(combined.face(f).surface, Surface::Nurbs(_)))
+        .unwrap();
+    let cyl_face = combined
+        .face_ids()
+        .find(|&f| matches!(combined.face(f).surface, Surface::Cylinder(_)))
+        .unwrap();
+    let mut ring_edges = crate::hash::HashSet::default();
+    for &lp in &combined.face(roof_face).loops {
+        for &c in &combined.lp(lp).coedges {
+            let e = combined.coedge(c).edge;
+            let on_cyl = combined.face(cyl_face).loops.iter().any(|&clp| {
+                combined
+                    .lp(clp)
+                    .coedges
+                    .iter()
+                    .any(|&cc| combined.coedge(cc).edge == e)
+            });
+            if on_cyl {
+                ring_edges.insert(e);
+            }
+        }
+    }
+    let shift = Vec3::new(0.0, 0.0, 2e-5);
+    let mut tol_brep = crate::topo::Brep::new();
+    let vs: Vec<_> = combined
+        .vertex_ids()
+        .map(|v| tol_brep.add_vertex(combined.vertex(v).point))
+        .collect();
+    let es: Vec<_> = combined
+        .edge_ids()
+        .map(|e| {
+            let x = combined.edge(e);
+            let (s, t) = (vs[x.start.index()], vs[x.end.index()]);
+            match &x.curve {
+                Some(c) if ring_edges.contains(&e) => {
+                    let moved = c.transformed(&crate::math::Transform::translation(shift));
+                    let id = tol_brep.add_edge(moved, x.range, s, t);
+                    tol_brep.set_edge_tolerance(id, 3e-5);
+                    tol_brep.set_vertex_tolerance(s, 3e-5);
+                    tol_brep.set_vertex_tolerance(t, 3e-5);
+                    id
+                }
+                Some(c) => tol_brep.add_edge(c.clone(), x.range, s, t),
+                None => tol_brep.add_degenerate_edge(s, x.range),
+            }
+        })
+        .collect();
+    let fs: Vec<_> = combined
+        .face_ids()
+        .map(|f| {
+            let face = combined.face(f);
+            let id = tol_brep.add_face(face.surface.clone(), face.reversed, face.names.clone());
+            for &lp in &face.loops {
+                let specs = combined
+                    .lp(lp)
+                    .coedges
+                    .iter()
+                    .map(|&c| {
+                        let co = combined.coedge(c);
+                        crate::topo::CoedgeSpec {
+                            edge: es[co.edge.index()],
+                            reversed: co.reversed,
+                            pcurve: if ring_edges.contains(&co.edge) {
+                                let edge = tol_brep.edge(es[co.edge.index()]);
+                                let start = if co.reversed { edge.end } else { edge.start };
+                                let p = tol_brep.vertex(start).point;
+                                crate::topo::PCurve::Projected {
+                                    seed: face.surface.project(p),
+                                }
+                            } else {
+                                co.pcurve.clone()
+                            },
+                        }
+                    })
+                    .collect();
+                tol_brep.add_loop(id, specs);
+            }
+            id
+        })
+        .collect();
+    for sh in combined.shell_ids() {
+        let _ = tol_brep.add_shell(
+            combined
+                .shell(sh)
+                .faces
+                .iter()
+                .map(|f| fs[f.index()])
+                .collect(),
+        );
+    }
+    for so in combined.solid_ids() {
+        tol_brep.add_solid_of(combined.solid(so).shells.clone(), combined.solid(so).outer);
+    }
+    tol_brep.pair_radial();
+    assert_eq!(check::check(&tol_brep), []);
+
+    let step1 = write(&tol_brep, "tol_roof").expect("first write");
+    let rt1 = super::read_part(step1.as_bytes(), "rt1").expect("first re-import");
+    assert_eq!(check::check(&rt1), []);
+    let step2 = write(&rt1, "tol_roof_2").expect("second write");
+    let rt2 = super::read_part(step2.as_bytes(), "rt2").expect("second re-import");
+    assert_eq!(check::check(&rt2), []);
+    let m = crate::mesh::tessellate(&rt2, &crate::mesh::MeshOptions::new(0.2, 0.2))
+        .expect("re-imported tolerant NURBS solid meshes cleanly");
+    let s = rt2.solid_ids().next().unwrap();
+    assert!(crate::mesh::report(&rt2, &m, s).watertight());
+    assert!((measure::volume(&rt2) - measure::volume(&combined)).abs() < 1e-2);
+}

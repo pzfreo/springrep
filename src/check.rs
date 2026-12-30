@@ -1187,6 +1187,7 @@ fn start_uv(b: &Brep, c: CoedgeId) -> Vec2 {
     match &co.pcurve {
         PCurve::Affine { origin, dir } => *origin + *dir * t,
         PCurve::Spline { uv } => spline_uv(uv, t),
+        PCurve::Rational { uv } => crate::topo::pcurve::nurbs_uv(uv, t),
         PCurve::Projected { seed } => *seed,
     }
 }

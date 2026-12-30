@@ -363,7 +363,9 @@ impl Brep {
                 PCurve::Projected { .. } => PCurve::Projected {
                     seed: at(ends[i], on),
                 },
-                spline @ PCurve::Spline { .. } => spline.mapped(&|uv| at(uv, on)),
+                spline @ (PCurve::Spline { .. } | PCurve::Rational { .. }) => {
+                    spline.mapped(&|uv| at(uv, on))
+                }
             };
             c.reversed = !c.reversed;
         }
@@ -407,6 +409,12 @@ impl Brep {
                 PCurve::Projected { seed } => PCurve::Projected { seed: by(*seed) },
                 PCurve::Spline { uv } => PCurve::Spline {
                     uv: pcurve::stretch_spline(&pcurve::map_spline(uv, &by), grows[c.edge.index()]),
+                },
+                PCurve::Rational { uv } => PCurve::Rational {
+                    uv: Box::new(pcurve::stretch_nurbs(
+                        &pcurve::map_nurbs(uv, &by),
+                        grows[c.edge.index()],
+                    )),
                 },
             };
         }

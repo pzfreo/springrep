@@ -9,14 +9,17 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use crate::{
-    geom::{BSpline, Curve, Surface},
+    geom::{BSpline, Curve, NurbsCurve, Surface},
     math::{Aabb, Point3, Vec2, Vec3},
     mesh::bvh::Bvh,
     numeric::solve2,
     tol,
     topo::{
         PCurve,
-        pcurve::{lift_onto, lift_onto_or_keep, map_spline, spline_rate, spline_uv},
+        pcurve::{
+            lift_onto, lift_onto_or_keep, map_nurbs, map_spline, nurbs_rate, nurbs_uv, spline_rate,
+            spline_uv,
+        },
         project_on,
     },
 };
@@ -30,6 +33,8 @@ pub(crate) enum UvMap {
     Projected,
     /// A spline's point at `t`, as [`PCurve::Spline`] holds it.
     Spline(Rc<BSpline>),
+    /// A rational B-spline's point at `t`, as [`PCurve::Rational`] holds it.
+    Rational(Rc<NurbsCurve>),
 }
 
 impl UvMap {
@@ -42,6 +47,7 @@ impl UvMap {
             },
             PCurve::Projected { .. } => UvMap::Projected,
             PCurve::Spline { uv } => UvMap::Spline(Rc::new(uv.clone())),
+            PCurve::Rational { uv } => UvMap::Rational(Rc::new((**uv).clone())),
         }
     }
 
@@ -54,6 +60,9 @@ impl UvMap {
             },
             UvMap::Projected => PCurve::Projected { seed },
             UvMap::Spline(uv) => PCurve::Spline { uv: (**uv).clone() },
+            UvMap::Rational(uv) => PCurve::Rational {
+                uv: Box::new((**uv).clone()),
+            },
         }
     }
 
@@ -66,6 +75,7 @@ impl UvMap {
             },
             UvMap::Projected => UvMap::Projected,
             UvMap::Spline(uv) => UvMap::Spline(Rc::new(map_spline(uv, f))),
+            UvMap::Rational(uv) => UvMap::Rational(Rc::new(map_nurbs(uv, f))),
         }
     }
 }
@@ -106,6 +116,7 @@ impl Trim {
         match &self.map {
             UvMap::Affine { origin, dir } => *origin + *dir * t,
             UvMap::Spline(uv) => spline_uv(uv, t),
+            UvMap::Rational(uv) => nurbs_uv(uv, t),
             UvMap::Projected => match &self.curve {
                 Some(c) => {
                     // Towards the trim's inside, the side its points near a pole come from.
@@ -227,7 +238,7 @@ impl Trim {
     /// swing past a point, and the winding about the point read from the chord is then wrong.
     pub(crate) fn steps(&self) -> usize {
         let pieces = match (&self.map, &self.curve) {
-            (UvMap::Projected | UvMap::Spline(_), Some(c)) => {
+            (UvMap::Projected | UvMap::Spline(_) | UvMap::Rational(_), Some(c)) => {
                 c.breakpoints(self.t0.min(self.t1), self.t0.max(self.t1))
                     .len()
                     + 1
@@ -262,6 +273,7 @@ impl Trim {
         match &self.map {
             UvMap::Affine { dir, .. } => *dir * sign,
             UvMap::Spline(uv) => spline_rate(uv, self.t0) * sign,
+            UvMap::Rational(uv) => nurbs_rate(uv, self.t0) * sign,
             UvMap::Projected => {
                 let Some(c) = &self.curve else {
                     return Vec2::ZERO;
@@ -289,6 +301,7 @@ impl Trim {
         match (&self.map, &self.curve) {
             (UvMap::Affine { dir, .. }, _) => *dir,
             (UvMap::Spline(sp), _) => spline_rate(sp, t),
+            (UvMap::Rational(sp), _) => nurbs_rate(sp, t),
             (UvMap::Projected, Some(c)) => uv_rate(s, uv, c.d1(t).1),
             (UvMap::Projected, None) => Vec2::ZERO,
         }
@@ -357,6 +370,7 @@ enum FrozenMap {
     Affine { origin: Vec2, dir: Vec2 },
     Projected,
     Spline(Arc<BSpline>),
+    Rational(Arc<NurbsCurve>),
 }
 
 impl FrozenTrim {
@@ -371,6 +385,7 @@ impl FrozenTrim {
                 UvMap::Affine { origin, dir } => FrozenMap::Affine { origin, dir },
                 UvMap::Projected => FrozenMap::Projected,
                 UvMap::Spline(uv) => FrozenMap::Spline(Arc::new(Rc::unwrap_or_clone(uv))),
+                UvMap::Rational(uv) => FrozenMap::Rational(Arc::new(Rc::unwrap_or_clone(uv))),
             },
             uv0: tr.uv0,
             uv1: tr.uv1,
@@ -387,6 +402,7 @@ impl Run for FrozenTrim {
         match &self.map {
             FrozenMap::Affine { origin, dir } => *origin + *dir * t,
             FrozenMap::Spline(uv) => spline_uv(uv, t),
+            FrozenMap::Rational(uv) => nurbs_uv(uv, t),
             FrozenMap::Projected => match &self.curve {
                 Some(c) => {
                     // Towards the trim's inside, the side its points near a pole come from.
@@ -1983,7 +1999,7 @@ impl Domain {
                 for tr in l {
                     let n = match tr.map {
                         UvMap::Affine { .. } => 1,
-                        UvMap::Projected | UvMap::Spline(_) => per_trim,
+                        UvMap::Projected | UvMap::Spline(_) | UvMap::Rational(_) => per_trim,
                     };
                     let pl = tr.polyline(&self.surface, n);
                     pts.extend_from_slice(&pl[..pl.len() - 1]);
