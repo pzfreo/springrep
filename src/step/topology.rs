@@ -2327,7 +2327,7 @@ pub(super) fn remap_pcurve_domain(
 /// Converts a STEP 2-D `PCurve` from the file's surface parameter units into kernel `(u, v)`
 /// parameters. On non-`Nurbs` surfaces, only `PCurve::Rational` is lifted so analytic line/conic
 /// pcurve handling stays unchanged.
-fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Vec<PCurve> {
+pub(super) fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Vec<PCurve> {
     if matches!(s, Surface::Nurbs(_)) {
         return vec![pc.clone()];
     }
@@ -3412,6 +3412,37 @@ fn built(
         let (ranges, _) = heal::heal(&mut raw)?;
         return assemble(ctx, &raw, &ranges, None).map(|b| (b, names(), sources(), None, turned));
     }
+    // Count face-coedge uses in `file` that carry a supported 2-D `PCurve::Rational` so an exact
+    // read with `within = tol::LINEAR` does not silently discard sub-uncertainty rational pcurves
+    // when 3-D curves already agree within `tol::LINEAR`.
+    let file_rational_uses: usize = file
+        .faces
+        .iter()
+        .map(|face| {
+            let Some(sid) = file.surface_ids.get(&face.id) else {
+                return 0;
+            };
+            face.bounds
+                .iter()
+                .flat_map(|(_, uses)| uses)
+                .filter(|u| {
+                    let eid = file.edges[u.edge].id;
+                    file.pcurves.get(&eid).is_some_and(|ps| {
+                        ps.iter().any(|(id, pc)| {
+                            id == sid
+                                && matches!(pc, PCurve::Rational { .. })
+                                && !step_pcurve_variants(&face.surface, pc, file.units).is_empty()
+                        })
+                    })
+                })
+                .count()
+        })
+        .sum();
+    let rational_pcurve_count = |b: &Brep| -> usize {
+        b.coedge_ids()
+            .filter(|&c| matches!(b.coedge(c).pcurve, PCurve::Rational { .. }))
+            .count()
+    };
     // What healing found where faces touch, for each time it is tried.
     let mut memo = heal::Held::default();
     let mut exact = || {
@@ -3437,7 +3468,10 @@ fn built(
                 file.faces.iter().zip(&raw.faces).any(|(a, b)| {
                     matches!(&a.surface, Surface::Nurbs(_)) && a.surface != b.surface
                 });
-            assemble(ctx, &raw, &ranges, None).map(|b| (b, healed, lost_rational || moved_nurbs))
+            assemble(ctx, &raw, &ranges, None).map(|b| {
+                let kept_pc = rational_pcurve_count(&b);
+                (b, healed, lost_rational || moved_nurbs, kept_pc)
+            })
         })
     };
     let within = uncertainty.filter(|&u| u > tol::LINEAR);
@@ -3446,22 +3480,33 @@ fn built(
     // only if that fails.
     let kept = within.is_some() && ours;
     // Healing that moves geometry further than the file says its geometry meets—or that alters a
-    // B-spline surface or downgrades a rational curve when the file states an uncertainty—has
-    // changed the shape, not closed it: the file's geometry is kept instead where tolerances can
-    // hold it.
+    // B-spline surface, downgrades a rational curve, or drops a sub-uncertainty rational pcurve
+    // when the file states an uncertainty—has changed the shape, not closed it: the file's
+    // geometry is kept instead where tolerances can hold it.
+    let mut only_dropped_rational_pc = false;
     let why = if kept {
         None
     } else {
         match exact() {
-            Ok((b, healed, altered_nurbs))
+            Ok((b, healed, altered_nurbs, kept_pc))
                 if !only_loose()
                     && within.is_none_or(|w| {
-                        !altered_nurbs && healed.as_ref().is_none_or(|h| h.moved <= w)
+                        !altered_nurbs
+                            && kept_pc >= file_rational_uses
+                            && healed.as_ref().is_none_or(|h| h.moved <= w)
                     }) =>
             {
                 return Ok((b, names(), sources(), healed, turned));
             }
-            why => Some(why),
+            Ok((b, healed, altered_nurbs, kept_pc)) => {
+                if let Some(w) = within {
+                    only_dropped_rational_pc = !altered_nurbs
+                        && kept_pc < file_rational_uses
+                        && healed.as_ref().is_none_or(|h| h.moved <= w);
+                }
+                Some(Ok((b, healed, altered_nurbs, kept_pc)))
+            }
+            Err(e) => Some(Err(e)),
         }
     };
     // A heal that failed because it was canceled says nothing about the solid: stop here.
@@ -3480,13 +3525,22 @@ fn built(
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, srcs, moved)) if !only_loose() => return Ok((b, names(), srcs, moved, turned)),
+        Ok((b, srcs, moved)) if !only_loose() => {
+            if only_dropped_rational_pc
+                && let Some(Ok((_, _, _, exact_pc))) = &why
+                && rational_pcurve_count(&b) <= *exact_pc
+            {
+                String::from("kept no additional rational pcurves")
+            } else {
+                return Ok((b, names(), srcs, moved, turned));
+            }
+        }
         Ok(_) => String::from("kept as the file has it, which the test sets aside"),
         Err(t) => t,
     };
     ctx.poll()?;
     match why.unwrap_or_else(exact) {
-        Ok((b, healed, _)) if !only_loose() => Ok((b, names(), sources(), healed, turned)),
+        Ok((b, healed, _, _)) if !only_loose() => Ok((b, names(), sources(), healed, turned)),
         last => {
             let e = last.err().map_or_else(
                 || String::from("healed, which the test sets aside"),

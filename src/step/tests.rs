@@ -9114,15 +9114,122 @@ END-ISO-10303-21;
     );
     let out = write(&b, "rat_rt").expect("write rational STEP");
     let out_rat = out.matches("RATIONAL_B_SPLINE_CURVE(").count();
-    // 1 3D rational edge (#210) + 3 explicit 2D rational pcurves + 1 plane-projected 2D rational
-    // pcurve on the right plane for #210 = 5 RATIONAL_B_SPLINE_CURVE entities.
-    assert!(
-        out_rat >= 4,
-        "expected >= 4 RATIONAL_B_SPLINE_CURVE entities on write, got {out_rat}"
+    // 2 3D rational edges (#78, #210) + 3 explicit 2D rational pcurves (#84, #204, #214)
+    // + 1 plane-projected 2D rational pcurve on the right plane for #210 = 6.
+    assert_eq!(
+        out_rat, 6,
+        "expected exactly 6 RATIONAL_B_SPLINE_CURVE entities on write, got {out_rat}"
     );
     let rt = super::read_part(out.as_bytes(), "rat_rt").expect("re-import written STEP");
     assert_eq!(check::check(&rt), []);
     assert!((measure::volume(&rt) - 1000.0).abs() < 1e-6);
+}
+
+#[test]
+fn sub_uncertainty_rational_pcurve_on_cylinder_with_trimmed_curve_survives_exact_3d_read() {
+    // Closed cylinder (r = 10, h = 10) with exact 3D curves (0 mm error to all surfaces) and
+    // stated uncertainty 1e-4 mm. One meridian edge has a 3D rational B-spline on [0, 10] with
+    // weights (1, 2, 1) and a TRIMMED_CURVE-wrapped SURFACE_CURVE whose 2D PCURVE (also wrapped
+    // in TRIMMED_CURVE) on the CYLINDRICAL_SURFACE is a [0, 1] rational B-spline with weights
+    // (2, 4, 2) and a 2e-6 mm midpoint circumferential residual (above tol::LINEAR = 1e-7 mm,
+    // within stated = 1e-4 mm). This exercises:
+    // - TRIMMED_CURVE unwrapping in pcurves_of and curve_2d
+    // - topology::built falling through from exact() to tolerant(&file) when exact() drops a
+    //   sub-uncertainty PCurve::Rational despite exact 3D geometry
+    // - heal::pcurve_gaps measuring step_pcurve_variants + remap_pcurve_domain on Surface::Cylinder
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('sub-uncertainty analytic rational pcurve'),'2;1');
+FILE_NAME('cyl_rat.step','2026-01-01T00:00:00',(''),(''),'','external','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#3=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));
+#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-4),#1,'tol','');
+#5=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('3D',''));
+#6=(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D',''));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=CARTESIAN_POINT('',(0.,0.,10.));
+#12=DIRECTION('',(0.,0.,1.));
+#13=DIRECTION('',(1.,0.,0.));
+#14=DIRECTION('',(0.,0.,-1.));
+#15=AXIS2_PLACEMENT_3D('',#10,#12,#13);
+#16=AXIS2_PLACEMENT_3D('',#11,#12,#13);
+#17=AXIS2_PLACEMENT_3D('',#10,#14,#13);
+#20=CARTESIAN_POINT('',(10.,0.,0.));
+#21=CARTESIAN_POINT('',(10.,0.,10.));
+#22=VERTEX_POINT('',#20);
+#23=VERTEX_POINT('',#21);
+#30=CYLINDRICAL_SURFACE('',#15,10.);
+#31=PLANE('',#17);
+#32=PLANE('',#16);
+#40=CIRCLE('',#15,10.);
+#41=CIRCLE('',#16,10.);
+#42=CARTESIAN_POINT('',(10.,0.,5.));
+#43=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#20,#42,#21),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,10.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,2.,1.))REPRESENTATION_ITEM(''));
+#50=CARTESIAN_POINT('',(0.,0.));
+#51=CARTESIAN_POINT('',(6.E-7,5.));
+#52=CARTESIAN_POINT('',(0.,10.));
+#53=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#50,#51,#52),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((2.,4.,2.))REPRESENTATION_ITEM(''));
+#54=TRIMMED_CURVE('',#53,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);
+#55=DEFINITIONAL_REPRESENTATION('',(#54),#6);
+#56=PCURVE('',#30,#55);
+#57=SURFACE_CURVE('',#43,(#56),.PCURVE_S1.);
+#58=TRIMMED_CURVE('',#57,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);
+#60=EDGE_CURVE('',#22,#22,#40,.T.);
+#61=EDGE_CURVE('',#23,#23,#41,.T.);
+#62=EDGE_CURVE('',#22,#23,#58,.T.);
+#70=ORIENTED_EDGE('',*,*,#60,.T.);
+#71=ORIENTED_EDGE('',*,*,#62,.T.);
+#72=ORIENTED_EDGE('',*,*,#61,.F.);
+#73=ORIENTED_EDGE('',*,*,#62,.F.);
+#74=EDGE_LOOP('',(#70,#71,#72,#73));
+#75=FACE_OUTER_BOUND('',#74,.T.);
+#76=ADVANCED_FACE('cyl',(#75),#30,.T.);
+#80=ORIENTED_EDGE('',*,*,#60,.F.);
+#81=EDGE_LOOP('',(#80));
+#82=FACE_OUTER_BOUND('',#81,.T.);
+#83=ADVANCED_FACE('bot',(#82),#31,.T.);
+#84=ORIENTED_EDGE('',*,*,#61,.T.);
+#85=EDGE_LOOP('',(#84));
+#86=FACE_OUTER_BOUND('',#85,.T.);
+#87=ADVANCED_FACE('top',(#86),#32,.T.);
+#90=CLOSED_SHELL('',(#76,#83,#87));
+#91=MANIFOLD_SOLID_BREP('cyl_rat',#90);
+#92=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#91),#5);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let b = super::read_part(step.as_bytes(), "cyl_rat").expect("read cylindrical rational STEP");
+    assert_eq!(check::check(&b), []);
+    let rat_pcurves = b
+        .coedge_ids()
+        .filter(|&c| matches!(b.coedge(c).pcurve, crate::topo::PCurve::Rational { .. }))
+        .count();
+    assert_eq!(
+        rat_pcurves, 2,
+        "expected both seam uses of sub-uncertainty PCurve::Rational on CYLINDRICAL_SURFACE to survive, got {rat_pcurves}"
+    );
+    let out = write(&b, "cyl_rat_out").expect("write cylindrical rational STEP");
+    assert_eq!(
+        out.matches("RATIONAL_B_SPLINE_CURVE((2.,4.,2.))").count()
+            + out
+                .matches("RATIONAL_B_SPLINE_CURVE((2.0,4.0,2.0))")
+                .count(),
+        2,
+        "expected 2D rational pcurve with (2,4,2) weights on both seam coedges of CYLINDRICAL_SURFACE:\n{out}"
+    );
+    assert_eq!(
+        out.matches("RATIONAL_B_SPLINE_CURVE(").count(),
+        3,
+        "expected 1 3D + 2 2D RATIONAL_B_SPLINE_CURVE entities on write:\n{out}"
+    );
+    let rt = super::read_part(out.as_bytes(), "cyl_rat_rt").expect("re-import written STEP");
+    assert_eq!(check::check(&rt), []);
+    let expected_vol = std::f64::consts::PI * 100.0 * 10.0;
+    assert!((measure::volume(&rt) - expected_vol).abs() < 1e-4);
 }
 
 #[test]
