@@ -2109,6 +2109,58 @@ fn whole_fans(b: &Brep, v: VertexId, mut fans: Vec<Vec<CoedgeId>>) -> Vec<Vec<Co
             _ => i += 1,
         }
     }
+    // Two fans round a non-radial vertex that share a face on different loops (e.g. an inner loop
+    // tangent to an outer loop) or across a seam edge of that face belong to the same piece and
+    // must share one `VERTEX_POINT`. Two fans visiting the same non-seam loop of one face are a
+    // pinched corner on a single wire and stay separate `VERTEX_POINT`s so the wire stays simple.
+    let has_radial = fans.iter().flatten().any(|&c| {
+        if b.edge_uses(b.coedge(c).edge).len() > 2 {
+            return true;
+        }
+        let cs = &b.lp(b.coedge(c).lp).coedges;
+        cs.iter()
+            .position(|&x| x == c)
+            .is_some_and(|k| b.edge_uses(b.coedge(cs[(k + 1) % cs.len()]).edge).len() > 2)
+    });
+    let on_face_seam = |c: CoedgeId| {
+        let f = b.coedge_face(c);
+        let is_seam = |x: CoedgeId| {
+            b.partner(x)
+                .is_some_and(|p| p != x && b.coedge_face(p) == f)
+                && slit_mate(b, x).is_none()
+        };
+        if is_seam(c) {
+            return true;
+        }
+        let cs = &b.lp(b.coedge(c).lp).coedges;
+        cs.iter()
+            .position(|&x| x == c)
+            .is_some_and(|k| is_seam(cs[(k + 1) % cs.len()]))
+    };
+    if !has_radial && fans.len() > 1 {
+        let mut i = 0;
+        while i < fans.len() {
+            let entries_i: Vec<_> = fans[i]
+                .iter()
+                .map(|&c| (b.coedge_face(c), b.coedge(c).lp, on_face_seam(c)))
+                .collect();
+            if let Some(j) = ((i + 1)..fans.len()).find(|&j| {
+                fans[j].iter().any(|&c| {
+                    let f = b.coedge_face(c);
+                    let lp = b.coedge(c).lp;
+                    let seam_c = on_face_seam(c);
+                    entries_i
+                        .iter()
+                        .any(|&(fi, lpi, seami)| fi == f && (lpi != lp || (seami && seam_c)))
+                })
+            }) {
+                let rest = fans.remove(j);
+                fans[i].extend(rest);
+            } else {
+                i += 1;
+            }
+        }
+    }
     fans
 }
 
@@ -3498,5 +3550,169 @@ mod tests {
             (crate::measure::volume(&back) - crate::measure::volume(&solid)).abs() <= 1e-6,
             "volume mismatch after cusp STEP round-trip"
         );
+    }
+
+    #[test]
+    fn whole_fans_merges_non_radial_multi_loop_fans_and_keeps_pinched_or_radial_separate() {
+        use crate::geom::Line;
+        use crate::topo::CoedgeSpec;
+
+        let make_line_edge = |b: &mut Brep, u: VertexId, w: VertexId| {
+            let (line, len) = Line::through(b.vertex(u).point, b.vertex(w).point).unwrap();
+            b.add_edge(Curve::Line(line), (0.0, len), u, w)
+        };
+        let plane_spec = |b: &Brep, e: EdgeId, reversed: bool| {
+            let ed = b.edge(e);
+            let p = if reversed {
+                b.vertex(ed.end).point
+            } else {
+                b.vertex(ed.start).point
+            };
+            CoedgeSpec {
+                edge: e,
+                reversed,
+                pcurve: PCurve::Projected {
+                    seed: Vec2::new(p.x, p.y),
+                },
+            }
+        };
+
+        // 1. Planar face with an outer loop and an inner loop sharing one non-radial vertex `v`:
+        //    `fans_at_vertices` sees two open fans on different loops of the same face, and
+        //    `whole_fans` merges them into one fan (one `VERTEX_POINT`).
+        {
+            let mut b = Brep::new();
+            let v = b.add_vertex(Point3::new(5.0, 0.0, 0.0));
+            let o1 = b.add_vertex(Point3::new(10.0, 0.0, 0.0));
+            let o2 = b.add_vertex(Point3::new(10.0, 10.0, 0.0));
+            let o3 = b.add_vertex(Point3::new(0.0, 10.0, 0.0));
+            let o4 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+            let i1 = b.add_vertex(Point3::new(3.0, 4.0, 0.0));
+            let i2 = b.add_vertex(Point3::new(7.0, 4.0, 0.0));
+
+            let outer_es = [
+                make_line_edge(&mut b, v, o1),
+                make_line_edge(&mut b, o1, o2),
+                make_line_edge(&mut b, o2, o3),
+                make_line_edge(&mut b, o3, o4),
+                make_line_edge(&mut b, o4, v),
+            ];
+            let inner_es = [
+                make_line_edge(&mut b, v, i1),
+                make_line_edge(&mut b, i1, i2),
+                make_line_edge(&mut b, i2, v),
+            ];
+            let f = b.add_face(
+                Surface::Plane(Plane {
+                    frame: Frame::WORLD,
+                }),
+                false,
+                [],
+            );
+            let outer_specs: Vec<_> = outer_es
+                .into_iter()
+                .map(|e| plane_spec(&b, e, false))
+                .collect();
+            let inner_specs: Vec<_> = inner_es
+                .into_iter()
+                .map(|e| plane_spec(&b, e, false))
+                .collect();
+            b.add_loop(f, outer_specs);
+            b.add_loop(f, inner_specs);
+            b.index_uses();
+
+            let raw_fans = crate::check::fans_at_vertices(&b).remove(&v).unwrap();
+            assert_eq!(raw_fans.len(), 2);
+            let merged = whole_fans(&b, v, raw_fans);
+            assert_eq!(merged.len(), 1);
+
+            // STEP export of the sheet emits one `VERTEX_POINT` per vertex (merging the two
+            // non-radial fans at `v` into a single `VERTEX_POINT`).
+            let sh = b.add_shell(vec![f]);
+            let _ = sh;
+            let text = super::write(&Ctx::NONE, &b, "two_loop_tangent").unwrap();
+            let vp_count = text
+                .lines()
+                .filter(|l| l.contains("=VERTEX_POINT("))
+                .count();
+            assert_eq!(vp_count, b.vertex_ids().count());
+        }
+
+        // 2. Pinched corner on a single non-seam loop of one face: both corners lie on the same
+        //    loop (`lpi == lp`) without a seam, so `whole_fans` must keep them separate.
+        {
+            let mut b = Brep::new();
+            let v = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+            let a = b.add_vertex(Point3::new(4.0, 1.0, 0.0));
+            let c = b.add_vertex(Point3::new(4.0, 4.0, 0.0));
+            let d = b.add_vertex(Point3::new(-4.0, 4.0, 0.0));
+            let e_pt = b.add_vertex(Point3::new(-4.0, 1.0, 0.0));
+
+            let es = [
+                make_line_edge(&mut b, v, a),
+                make_line_edge(&mut b, a, c),
+                make_line_edge(&mut b, c, v),
+                make_line_edge(&mut b, v, d),
+                make_line_edge(&mut b, d, e_pt),
+                make_line_edge(&mut b, e_pt, v),
+            ];
+            let f = b.add_face(
+                Surface::Plane(Plane {
+                    frame: Frame::WORLD,
+                }),
+                false,
+                [],
+            );
+            let specs: Vec<_> = es.into_iter().map(|e| plane_spec(&b, e, false)).collect();
+            b.add_loop(f, specs);
+            b.index_uses();
+
+            let raw_fans = crate::check::fans_at_vertices(&b).remove(&v).unwrap();
+            assert_eq!(raw_fans.len(), 2);
+            let kept = whole_fans(&b, v, raw_fans);
+            assert_eq!(kept.len(), 2);
+
+            // STEP export keeps two `VERTEX_POINT`s at the pinched corner so the wire stays simple.
+            let _ = b.add_shell(vec![f]);
+            let text = super::write(&Ctx::NONE, &b, "pinched_loop").unwrap();
+            let vp_count = text
+                .lines()
+                .filter(|l| l.contains("=VERTEX_POINT("))
+                .count();
+            assert_eq!(vp_count, b.vertex_ids().count() + 1);
+        }
+
+        // 3. Radial vertex (two blocks sharing an edge): `has_radial` is true, so `whole_fans`
+        //    keeps the two solids' vertex fans separate.
+        {
+            let a = crate::sweep::extrude(
+                &crate::profile::Profile::rect(Vec2::new(5.0, 5.0), 10.0, 10.0),
+                &Frame::WORLD,
+                10.0,
+                "a",
+            )
+            .unwrap();
+            let b_box = crate::sweep::extrude(
+                &crate::profile::Profile::rect(Vec2::new(15.0, 15.0), 10.0, 10.0),
+                &Frame::WORLD,
+                10.0,
+                "b",
+            )
+            .unwrap();
+            let u = crate::boolean::union(&a, &b_box).unwrap();
+            let radial_v = u
+                .vertex_ids()
+                .find(|&vid| {
+                    let p = u.vertex(vid).point;
+                    (p.x - 10.0).abs() < 1e-6 && (p.y - 10.0).abs() < 1e-6 && p.z.abs() < 1e-6
+                })
+                .unwrap();
+            let raw_fans = crate::check::fans_at_vertices(&u)
+                .remove(&radial_v)
+                .unwrap();
+            assert_eq!(raw_fans.len(), 2);
+            let kept = whole_fans(&u, radial_v, raw_fans);
+            assert_eq!(kept.len(), 2);
+        }
     }
 }
