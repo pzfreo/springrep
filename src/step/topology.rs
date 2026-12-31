@@ -3692,7 +3692,19 @@ fn built(
     let mut file = own_nappes(join_contacts(raw))?;
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
-    let names = || file.faces.iter().map(|f| (f.id, f.name.clone())).collect();
+    let names_of = |r: &Raw| r.faces.iter().map(|f| (f.id, f.name.clone())).collect();
+    let names = || names_of(&file);
+    let remap_turned = |origin: &[usize]| -> Vec<(usize, usize)> {
+        turned
+            .iter()
+            .filter_map(|&(old_f, count)| {
+                origin
+                    .iter()
+                    .position(|&orig| orig == old_f)
+                    .map(|new_f| (new_f, count))
+            })
+            .collect()
+    };
     let sources_of = |r: &Raw| {
         let edges = r.edges.iter().map(|e| e.sources.clone()).collect();
         (edges, r.vertex_sources.clone())
@@ -3825,20 +3837,22 @@ fn built(
         heal::tolerate(ctx, &mut raw, within)
             .map_err(|t| format!("kept as the file has it, {t}"))
             .and_then(|t| {
+                let face_names = names_of(&raw);
+                let face_turned = remap_turned(&t.face_origin);
                 assemble(ctx, &raw, &t.ranges, Some(&t))
-                    .map(|b| (b, sources_of(&raw), t.moved))
+                    .map(|b| (b, face_names, sources_of(&raw), t.moved, face_turned))
                     .map_err(|e| format!("kept as the file has it, with local tolerances: {e}"))
             })
     };
     let t = match tolerant(&file) {
-        Ok((b, srcs, moved)) if !only_loose() => {
+        Ok((b, face_names, srcs, moved, face_turned)) if !only_loose() => {
             if only_dropped_rational_pc
                 && let Some(Ok((_, _, _, exact_pc))) = &why
                 && rational_pcurve_count(&b) <= *exact_pc
             {
                 String::from("kept no additional rational pcurves")
             } else {
-                return Ok((b, names(), srcs, moved, turned));
+                return Ok((b, face_names, srcs, moved, face_turned));
             }
         }
         Ok(_) => String::from("kept as the file has it, which the test sets aside"),
@@ -3858,8 +3872,8 @@ fn built(
             // A move past what the file states is reported, as an exact heal's is: only
             // [`heal::MAX_HEAL`] refuses one.
             let l = match tolerant(&loose) {
-                Ok((b, srcs, moved)) => {
-                    return Ok((b, names(), srcs, farther(healed, moved), turned));
+                Ok((b, face_names, srcs, moved, face_turned)) => {
+                    return Ok((b, face_names, srcs, farther(healed, moved), face_turned));
                 }
                 Err(l) => l,
             };
