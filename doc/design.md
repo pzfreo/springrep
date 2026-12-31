@@ -1305,7 +1305,10 @@ corner of two named edges: the pieces meet in a miter by default. Kinked away fr
 material over a concave upright, two rounds run past it to their common crease; with
 `corner_other: Sweep` the ball turns around the upright instead. Kinked toward their material,
 each piece ends on its own section at the vertex and the two cut one after the other, so the
-solid loses the larger cut where they overlap. An edge two
+solid loses the larger cut where they overlap. Two fills whose walls close round them end so
+too, or past it where the edge between leaning walls runs on past that section: one run on
+behind the other's wall would stand in front of it where that wall bends back, as a bump's does
+from the straight side of a boss. An edge two
 pairs pick is blended once, its face named for both. An exact pair takes only the edges where faces
 carrying the two names themselves meet, not every face on their surfaces: where a boss's underside
 lies on the block's top plane, the pair of the boss's side and the underside picks the convex edge
@@ -1434,7 +1437,9 @@ in volume (a notch's chamfer) and 4.9e-11 and 1.4e-10 (the notch's round).
 Each piece ends where its edge does, in one of ten ways:
 
 - **On a neighbour's section.** Pieces whose edges continue each other tangentially share their end
-  section exactly. They are glued into one tool along it without a boolean: the two blend surfaces
+  section exactly. Both faces can change at once, as at the foot of a chamfer passing from a flat
+  wall onto a cylinder, if the edges are both convex or both concave and the sections match.
+  The pieces are glued into one tool along that section without a boolean: the two blend surfaces
   touch tangentially there, which intersection cannot resolve.
 - **On a miter.** Two pieces on one face whose other faces are planes mirrored across the plane
   between them, where that mirror also takes the shared face onto itself: a plane square to it (a
@@ -1445,17 +1450,26 @@ Each piece ends where its edge does, in one of ten ways:
   either.
 - **Room for the miter.** Beyond the two end sections the contacts bound the extra
   region on the shared face. On a plane they are lines or circles; on a sphere they
-  are circles cut by the two contact planes. Check the face's boundary for crossings
-  of these limits and for loops wholly inside, skipping seams. A rim or hole can
-  interrupt the miter even when both strips fit and the tip lies on the face.
+  are circles cut by the two contact planes. A circle can cross the other contact
+  twice, so the region stops at the plane the two crossings mirror each other in:
+  through the axes of both circles, or through the one axis square to a line. Check
+  the face's boundary for crossings of these limits and for loops wholly inside,
+  skipping seams. A rim or hole can interrupt the miter even when both strips fit
+  and the tip lies on the face.
 - **On a cylindrical wall.** Where the walls are square to a flat face and one or both are
   cylinders, the two wall contacts meet on the upright one radius from the face. The contacts
   on the flat face are lines or circles. Their intersection gives the other end of the crease.
+  Sweep each strip past the upright just as far as its contact runs to that intersection, a
+  chamfer's as well: past an inward corner between bumps the contacts turn away from each other
+  and meet farther on than lines at the corner's angle would, and a ring swept much farther than
+  it needs comes round to its other end.
   Solve the crossing on the strips between those points and sew them with one shared edge.
-  A plane at the other end of a short arc can cut the round before its contact reaches
-  that plane. For two convex rounds, cut the pieces to their own end sections and cut the
-  region between those sections with a third tool. Its two curved faces continue the rounds
-  to the same crease. Where neither construction works, refuse the miter.
+  That needs every end of the group to be one a strip can stop at. An end can be one only a
+  tool makes: on a rounded upright or a hole's wall, at a corner's ball, or on a plane that
+  cuts a short arc before its contact reaches it. Then stop the pieces square at the
+  upright and take or add the region between their end sections with a tool of its own. Its
+  two blend faces continue the pieces' to the same crease. Chamfers of such walls take the
+  same tool. Where neither construction works, refuse the miter.
 - **Crossing at a corner** ([`blend/strip.rs`](../src/blend/strip.rs)). Two pieces, both convex
   or both concave, sharing one face at a vertex of three faces, across a sharp edge between two
   plane walls that no plane mirrors (a post off the middle of a ball, or longer than it is wide; a
@@ -1486,6 +1500,13 @@ Each piece ends where its edge does, in one of ten ways:
   block on its side, the wall and the block's sides leaning out by one angle, the rim's torus
   and each side's cylinder come to the curved edge between the walls at one point, and rounded
   at 0.5 to 2 the solid holds the volume its sections give to 1e-6.
+  Two fills across a concave edge between such walls, at the foot of a boss's straight side and of
+  a bump beside it, cross the same way: kinked by 5e-8 to 0.9 rad and filled at 0.2 and 1, the
+  solid holds the volume its sections give to 1e-9. Where walls that lean differently bring the
+  two to that edge at different points, a straight fill and a circular one are rolled a run at a
+  time ([`blend/rolled_mixed.rs`](../src/blend/rolled_mixed.rs)), each run on no farther past the
+  corner than the plane halving it. A face of the result that is neither the blend's nor on the
+  body is then an end of a run left standing, and refuses the fillet.
 
 Where every piece ends square on its own section, on one plane (another face's, or a miter's
 mirror) or at such a corner, no tool is made and nothing is cut: each piece's section is swept a
@@ -1520,7 +1541,9 @@ its own edge does not meet, is refused: the face's boundary would cross itself.
   them at the crease, above.
 - **On another face.** A piece whose edge runs into exactly one other face ends square on it when
   that face is a plane square to the edge; otherwise it runs past and is trimmed by that face's
-  plane, cylinder or cone, keeping the side its edge lies on. A straight convex piece whose edge
+  plane, cylinder or cone, keeping the side its edge lies on. An inside round can taper out between
+  two cylinders if exactly one is tangent to a support. That cylinder trims the round.
+  A straight convex piece whose edge
   runs into a corner of several other planes, every edge there convex (an octahedron's apex, or a
   corner earlier chamfers have cut), runs past it and is trimmed by each of those planes: the body
   there is the region inside all of them. The tools cut such a piece; chamfering a solid's edges
@@ -1732,6 +1755,9 @@ across several segments, leaving a crescent of one where it touches a section ar
 loses the corner the blend takes: along its boundary on each side, its edges are dropped up to the
 one the contact ends on, which is cut back; where the face turns past a half turn at the vertex, its
 first edge (a line, circle or ellipse) runs on past the vertex instead, and the face gains the area.
+For an inside round the first edge can also be an intersection curve. A short continuation in
+the outgoing direction is fitted on both surfaces using the old knots and the new contact.
+The fit must reach both the contact and the far vertex.
 Where the chain run on along its end edges' curves refuses (a curve carried on past its range can
 curl too sharply, within the reach of the trim, for the sections to fit), the fillet is made again
 running on straight along the tangent at each end, the ends cut, as it was made before it followed
@@ -2259,17 +2285,20 @@ walls' slabs reach it as the moved walls would.
 
 ### Shrinking a solid, and round shells
 
-`edit::offset` with a negative `d` shrinks a solid: the points of it at least `|d|` from its
-outside ([`rounded.rs`](../src/edit/rounded.rs)). It moves every face in by `|d|` and rounds each
-concave edge at `|d|`, the round being the cylinder of radius `|d|` about the edge itself; the
-convex edges stay sharp. Where a face beside a concave edge closes on the way (a neck narrower than
-`2|d|`), or a cone's apex is a concave point, it builds the set: a point inside the solid within
-`|d|` of its outside has its foot inside a face, on a concave edge or at a concave corner (a convex
-edge's inward normals all lie nearer one of its faces), so the shrunk solid is the solid less the
-union of each face's slab moved in, a tube about each concave edge and a ball at each corner of
-them (Rossignac and Requicha 1986). Every piece holds only points within `|d|` of the outside, so
-a piece more than needed loses nothing. Where the shrink cuts the solid in two, the difference
-keeps every piece as a solid of its own.
+`edit::offset` with a negative `d` shrinks a solid: the points of it at least `|d|` from its outside
+([`rounded.rs`](../src/edit/rounded.rs)). It moves every face in by `|d|` and rounds each concave
+edge at `|d|`, the round being the cylinder of radius `|d|` about the edge itself; the convex edges
+stay sharp. A moved face can be narrower than its round reaches, as the riser of a step lower than
+`|d|` is. A ball that rode its rim would leave the edge, so there, and where a solid grows, the
+fillet runs the face on past the rim and the face beyond cuts the round off (`RimOther::Extend`,
+above). Where a face beside a concave edge closes on the way (a neck narrower than `2|d|`), or a
+cone's apex is a concave point, it builds the set: a point inside the solid within `|d|` of its
+outside has its foot inside a face, on a concave edge or at a concave corner (a convex edge's inward
+normals all lie nearer one of its faces), so the shrunk solid is the solid less the union of each
+face's slab moved in, a tube about each concave edge and a ball at each corner of them (Rossignac
+and Requicha 1986). Every piece holds only points within `|d|` of the outside, so a piece more than
+needed loses nothing. Where the shrink cuts the solid in two, the difference keeps every piece as a
+solid of its own.
 
 `edit::shell_rounded` hollows a solid as `edit::shell` does, its wall every point within the
 thickness of the faces other than the open ones. An inward wall's cavity is the solid shrunk with
