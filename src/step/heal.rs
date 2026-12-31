@@ -1691,6 +1691,7 @@ fn file_distance(
     r: (f64, f64),
     t: f64,
     dropped: &[usize],
+    allow_remap: bool,
 ) -> Option<f64> {
     let face = &raw.faces[f];
     let Surface::Nurbs(n) = &face.surface else {
@@ -1726,7 +1727,8 @@ fn file_distance(
                 PCurve::Rational { uv } => Some(uv.domain()),
                 _ => None,
             };
-            if let Some((s0, s1)) = dom
+            if allow_remap
+                && let Some((s0, s1)) = dom
                 && r_span.abs() > 1e-12
                 && (s1 - s0).abs() > 1e-12
             {
@@ -2101,7 +2103,7 @@ fn sub_edge_gap(
         .iter()
         .map(|&f| {
             curve_gap_with(&edge.curve, sub, &raw.faces[f].surface, |t| {
-                file_distance(raw, e, f, sub, t, dropped_for_e).unwrap_or(f64::INFINITY)
+                file_distance(raw, e, f, sub, t, dropped_for_e, false).unwrap_or(f64::INFINITY)
             })
         })
         .fold(0.0, f64::max);
@@ -2117,20 +2119,25 @@ fn sub_edge_gap(
             }
             for &f in faces {
                 let face = &raw.faces[f];
-                if !matches!(face.surface, Surface::Nurbs(_)) {
-                    continue;
-                }
                 if raw.surface_ids.get(&face.id) != Some(id) {
                     continue;
                 }
-                let g = ts
+                let variants = super::topology::step_pcurve_variants(&face.surface, pc, raw.units);
+                if variants.is_empty() {
+                    continue;
+                }
+                let g = variants
                     .iter()
-                    .map(|&t| {
-                        file_uv(pc, t).map_or(f64::INFINITY, |uv| {
-                            face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
-                        })
+                    .map(|variant| {
+                        ts.iter()
+                            .map(|&t| {
+                                file_uv(variant, t).map_or(f64::INFINITY, |uv| {
+                                    face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+                                })
+                            })
+                            .fold(0.0, f64::max)
                     })
-                    .fold(0.0, f64::max);
+                    .fold(f64::INFINITY, f64::min);
                 if g <= s {
                     kept_pg = kept_pg.max(g);
                 }
@@ -2563,9 +2570,6 @@ fn try_snap_vertex(
     })
 }
 
-/// Splits long incident edges of vertex `v` near `v` where `v` itself meets its faces and edge
-/// ends within `MAX_SHARE * shortest_v`, so a wider interior gap further along a long edge does
-/// not inflate `v`'s tolerance past `MAX_SHARE` of a short edge ending at `v`.
 /// Collapses degenerate 2-edge strip faces whose two bounding edges connect the same two vertices
 /// and either collapse onto the same 1-D curve in surface parameters (zero UV area) or stay within
 /// a tiny micro-strip, sewing the two neighbouring faces directly across the better-fitting edge
@@ -3579,7 +3583,7 @@ pub(super) fn tolerate(
                         curve_gap(&raw.edges[e].curve, r, &raw.faces[f].surface)
                     } else {
                         curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
-                            file_distance(raw, e, f, r, t, &dropped).unwrap_or(f64::INFINITY)
+                            file_distance(raw, e, f, r, t, &dropped, true).unwrap_or(f64::INFINITY)
                         })
                     }
                 })

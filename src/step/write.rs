@@ -4398,6 +4398,52 @@ mod tests {
             "refitted rational pcurve must preserve +TAU branch, got u={}",
             uv0.x
         );
+
+        // 9. Homogeneous rational sub-range trimming preserves exact evaluation and weights.
+        let rat_knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let rat_ctrl = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.5, 0.8, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ];
+        let rat_weights = [1.0, 2.5, 1.0];
+        let rat_curve = crate::geom::NurbsCurve::new(
+            2,
+            rat_knots.to_vec(),
+            rat_ctrl.to_vec(),
+            Some(rat_weights.to_vec()),
+        )
+        .unwrap();
+        let trimmed_rat = trim_pcurve_spline(
+            2,
+            &rat_knots,
+            &rat_ctrl,
+            Some(&rat_weights),
+            &line10,
+            (0.25, 0.75),
+            tol::LINEAR,
+            |q| q,
+        )
+        .expect("rational sub-range trim must succeed");
+        let Curve2::Spline {
+            knots: trk,
+            weights: trw,
+            ..
+        } = &trimmed_rat
+        else {
+            panic!("expected trimmed rational spline");
+        };
+        assert!(trw.is_some(), "trimmed rational pcurve must retain weights");
+        assert!((trk[2] - 0.25).abs() < 1e-12 && (trk[trk.len() - 3] - 0.75).abs() < 1e-12);
+        let ts: Vec<f64> = (0..=16).map(|i| 0.25 + 0.5 * i as f64 / 16.0).collect();
+        for (&t, uv) in ts.iter().zip(trimmed_rat.track(&ts)) {
+            let p = rat_curve.eval(t);
+            let expected = Vec2::new(p.x, p.y);
+            assert!(
+                uv.dist(expected) < 1e-13,
+                "trimmed rational pcurve diverged at t={t}: got {uv:?}, expected {expected:?}"
+            );
+        }
     }
 
     #[test]
