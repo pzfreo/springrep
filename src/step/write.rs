@@ -2389,6 +2389,7 @@ const PCURVE_FIT: f64 = 0.45 * tol::LINEAR;
 /// `edge_tol` in space along `curve` (and covers at least half of `range`'s parameter span).
 /// Returns `None` when the domain is invalid, collapsed, or falls short of `range` by more than
 /// `edge_tol`, so [`pcurve`] projects and fits a new pcurve over the whole edge instead.
+#[allow(clippy::too_many_arguments)]
 fn trim_pcurve_spline(
     degree: usize,
     knots: &[f64],
@@ -2779,7 +2780,25 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
         let put = b.uv_between(c, *start?)?;
         Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
     };
-    let fit = fitted((t0, t1), sampled_anchored, between, off, fit_budget)?;
+    let fit = fitted((t0, t1), sampled_anchored, between, off, fit_budget).or_else(|| {
+        if !anchored {
+            return None;
+        }
+        let unanchored_off =
+            |t: f64, uv: Vec2| surface_off_curve(s, curve.eval(t), uv, edge_tol, fit_budget);
+        let unanchored_between = |uvs: &[Vec2]| {
+            let start = if co.reversed { uvs.last() } else { uvs.first() };
+            let put = b.uv_between(c, *start?)?;
+            Some(move |[a, z]: [UvAt; 2], t| put(if co.reversed { [z, a] } else { [a, z] }, t))
+        };
+        fitted(
+            (t0, t1),
+            sampled,
+            unanchored_between,
+            unanchored_off,
+            fit_budget,
+        )
+    })?;
     Some(Curve2::Spline {
         degree: fit.degree(),
         knots: fit.knots().to_vec(),
@@ -2790,49 +2809,6 @@ pub(super) fn pcurve(b: &Brep, c: CoedgeId) -> Option<Curve2> {
             .collect(),
         weights: None,
     })
-}
-
-/// Trims a 2-D polynomial or rational B-spline pcurve to its edge's parameter range `(r0, r1)`
-/// using exact knot insertion so the written `PCURVE` matches the written `EDGE_CURVE`'s domain.
-fn trim_pcurve_spline(
-    degree: usize,
-    knots: &[f64],
-    ctrl: &[Point3],
-    weights: Option<&[f64]>,
-    range: (f64, f64),
-    placed: impl Fn(Vec2) -> Vec2,
-) -> Curve2 {
-    let (a, b) = (knots[degree], knots[knots.len() - 1 - degree]);
-    let slack = 1e-12 * (b - a).abs().max(1.0);
-    let snap = |t: f64| {
-        let t = t.clamp(a, b);
-        knots
-            .iter()
-            .copied()
-            .find(|k| (k - t).abs() <= slack)
-            .unwrap_or(t)
-    };
-    let (t0, t1) = (snap(range.0), snap(range.1));
-    if (t0 <= a && t1 >= b) || t0 >= t1 {
-        return Curve2::Spline {
-            degree,
-            knots: knots.to_vec(),
-            ctrl: ctrl.iter().map(|p| placed(Vec2::new(p.x, p.y))).collect(),
-            weights: weights.map(<[f64]>::to_vec),
-        };
-    }
-    let rational = weights.is_some();
-    let row = homogeneous(ctrl, weights);
-    let (out_knots, pts) = crate::geom::spline_piece(degree, knots, &row, (t0, t1));
-    Curve2::Spline {
-        degree,
-        knots: out_knots,
-        ctrl: cartesian(&pts)
-            .into_iter()
-            .map(|p| placed(Vec2::new(p.x, p.y)))
-            .collect(),
-        weights: rational.then(|| pts.iter().map(|q| q[3]).collect()),
-    }
 }
 
 /// Fit budget for a pcurve on an edge with local tolerance `edge_tol`.
