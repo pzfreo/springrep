@@ -2322,6 +2322,9 @@ impl Curve2 {
 
     /// The curve moved by `by` in the parameter plane.
     pub(super) fn shifted(self, by: Vec2) -> Curve2 {
+        if by == Vec2::ZERO {
+            return self;
+        }
         match self {
             Curve2::Line { origin, dir } => Curve2::Line {
                 origin: origin + by,

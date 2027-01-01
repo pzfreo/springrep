@@ -5102,7 +5102,10 @@ fn a_band_of_a_spline_surface_closed_round_one_parameter_is_read() {
     }
 }
 
-const STRICT: ReadOptions = ReadOptions { strict: true };
+const STRICT: ReadOptions = ReadOptions {
+    strict: true,
+    preserve: false,
+};
 
 #[test]
 fn options_are_set_one_by_name() {
@@ -5110,6 +5113,13 @@ fn options_are_set_one_by_name() {
     assert_eq!(
         ReadOptions::default().strict(true).strict(false),
         ReadOptions::default()
+    );
+    assert!(ReadOptions::default().preserve(true).preserve);
+    assert!(
+        !ReadOptions::default()
+            .preserve(true)
+            .preserve(false)
+            .preserve
     );
     assert!(WriteOptions::default().pcurves);
     assert!(!WriteOptions::default().pcurves(false).pcurves);
@@ -9995,4 +10005,740 @@ fn split_sphere_seam_loop_starts_at_pole_with_consistent_seam_pcurves() {
 
     assert_pcurves_follow(&b);
     round_trip(&b);
+}
+
+#[test]
+fn preserve_read_keeps_loose_freeform_edges_pcurves_and_vertices_across_resave_and_selective_edit()
+{
+    use crate::geom::{BSpline, NurbsSurface};
+    use crate::topo::{CoedgeSpec, PCurve};
+
+    // Build a 20 x 20 x 10 mm block whose top face is a bicubic NURBS dome, and perturb one of
+    // its top B-spline edges by 0.025 mm in Z (with matching 2D pcurves and a 0.012 mm vertex
+    // offset), mimicking an external CAD export with ~0.025 mm local edge tolerance.
+    let ku = vec![0.0, 0.0, 1.0, 1.0];
+    let kv = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let top_net = vec![
+        Vec3::new(0.0, 0.0, 10.0),
+        Vec3::new(0.0, 10.0, 12.0),
+        Vec3::new(0.0, 20.0, 10.0),
+        Vec3::new(20.0, 0.0, 10.0),
+        Vec3::new(20.0, 10.0, 12.0),
+        Vec3::new(20.0, 20.0, 10.0),
+    ];
+    let top_surf = Surface::Nurbs(Box::new(
+        NurbsSurface::new((1, 2), (ku, kv.clone()), (2, 3), top_net, None).unwrap(),
+    ));
+    // Front wall at y = 0 is also a bilinear NURBS surface [0, 20] x [0, 10] so the shared front-top
+    // edge carries explicit 2D spline pcurves on both faces.
+    let k1 = vec![0.0, 0.0, 1.0, 1.0];
+    let front_net = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+        Vec3::new(20.0, 0.0, 0.0),
+        Vec3::new(20.0, 0.0, 10.0),
+    ];
+    let front_surf = Surface::Nurbs(Box::new(
+        NurbsSurface::new((1, 1), (k1.clone(), k1), (2, 2), front_net, None).unwrap(),
+    ));
+
+    let mut b = Brep::new();
+    // Perturb v4 by (0.010, -0.008, 0.012) (~0.0176 mm) off exact corner (0, 0, 10).
+    let v0 = b.add_vertex(Vec3::new(0.0, 0.0, 0.0));
+    let v1 = b.add_vertex(Vec3::new(20.0, 0.0, 0.0));
+    let v2 = b.add_vertex(Vec3::new(20.0, 20.0, 0.0));
+    let v3 = b.add_vertex(Vec3::new(0.0, 20.0, 0.0));
+    let v4_pt = Vec3::new(0.010, -0.008, 10.012);
+    let v4 = b.add_vertex(v4_pt);
+    let v5 = b.add_vertex(Vec3::new(20.0, 0.0, 10.0));
+    let v6 = b.add_vertex(Vec3::new(20.0, 20.0, 10.0));
+    let v7 = b.add_vertex(Vec3::new(0.0, 20.0, 10.0));
+    b.set_vertex_tolerance(v4, 0.045);
+
+    let line_edge =
+        |b: &mut Brep, a: crate::topo::VertexId, z: crate::topo::VertexId, pa: Vec3, pz: Vec3| {
+            let d = pz - pa;
+            let len = d.norm();
+            b.add_edge(
+                Curve::Line(crate::geom::Line {
+                    origin: pa,
+                    dir: d * (1.0 / len),
+                }),
+                (0.0, len),
+                a,
+                z,
+            )
+        };
+    let e_b0 = line_edge(
+        &mut b,
+        v0,
+        v1,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(20.0, 0.0, 0.0),
+    );
+    let e_b1 = line_edge(
+        &mut b,
+        v1,
+        v2,
+        Vec3::new(20.0, 0.0, 0.0),
+        Vec3::new(20.0, 20.0, 0.0),
+    );
+    let e_b2 = line_edge(
+        &mut b,
+        v2,
+        v3,
+        Vec3::new(20.0, 20.0, 0.0),
+        Vec3::new(0.0, 20.0, 0.0),
+    );
+    let e_b3 = line_edge(
+        &mut b,
+        v3,
+        v0,
+        Vec3::new(0.0, 20.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.0),
+    );
+
+    let e_v0 = line_edge(
+        &mut b,
+        v0,
+        v4,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+    );
+    let e_v1 = line_edge(
+        &mut b,
+        v1,
+        v5,
+        Vec3::new(20.0, 0.0, 0.0),
+        Vec3::new(20.0, 0.0, 10.0),
+    );
+    let e_v2 = line_edge(
+        &mut b,
+        v2,
+        v6,
+        Vec3::new(20.0, 20.0, 0.0),
+        Vec3::new(20.0, 20.0, 10.0),
+    );
+    let e_v3 = line_edge(
+        &mut b,
+        v3,
+        v7,
+        Vec3::new(0.0, 20.0, 0.0),
+        Vec3::new(0.0, 20.0, 10.0),
+    );
+
+    // Loose front-top quadratic B-spline edge bowing by 0.050 mm at control point (-> 0.025 mm bow at midpoint!).
+    let loose_ctrl = vec![
+        Vec3::new(0.0, 0.0, 10.0),
+        Vec3::new(10.0, -0.030, 10.040),
+        Vec3::new(20.0, 0.0, 10.0),
+    ];
+    let loose_curve = Curve::BSpline(BSpline::new(2, kv.clone(), loose_ctrl.clone()).unwrap());
+    let e_t0 = b.add_edge(loose_curve.clone(), (0.0, 1.0), v4, v5);
+    b.set_edge_tolerance(e_t0, 0.045);
+
+    let arch_x20 = Curve::BSpline(
+        BSpline::new(
+            2,
+            kv.clone(),
+            vec![
+                Vec3::new(20.0, 0.0, 10.0),
+                Vec3::new(20.0, 10.0, 12.0),
+                Vec3::new(20.0, 20.0, 10.0),
+            ],
+        )
+        .unwrap(),
+    );
+    let e_t1 = b.add_edge(arch_x20, (0.0, 1.0), v5, v6);
+    let e_t2 = line_edge(
+        &mut b,
+        v6,
+        v7,
+        Vec3::new(20.0, 20.0, 10.0),
+        Vec3::new(0.0, 20.0, 10.0),
+    );
+    let arch_x0 = Curve::BSpline(
+        BSpline::new(
+            2,
+            kv.clone(),
+            vec![
+                Vec3::new(0.0, 20.0, 10.0),
+                Vec3::new(0.0, 10.0, 12.0),
+                Vec3::new(0.0, 0.0, 10.0),
+            ],
+        )
+        .unwrap(),
+    );
+    let e_t3 = b.add_edge(arch_x0, (0.0, 1.0), v7, v4);
+
+    // Explicit 2D spline trimming pcurves on top_surf and front_surf for e_t0 (with slight interior UV bow).
+    let pc_top = PCurve::Spline {
+        uv: BSpline::new(
+            2,
+            kv.clone(),
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.5, 0.0008, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            ],
+        )
+        .unwrap(),
+    };
+    let pc_front = PCurve::Spline {
+        uv: BSpline::new(
+            2,
+            kv.clone(),
+            vec![
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.5, 0.9985, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            ],
+        )
+        .unwrap(),
+    };
+
+    let proj = |s: &Surface, p: Vec3| PCurve::Projected { seed: s.project(p) };
+    let pl_bot = Surface::Plane(crate::geom::Plane {
+        frame: Frame::new(Vec3::ZERO, -Vec3::Z, Vec3::X).unwrap(),
+    });
+    let f_bot = b.add_face(pl_bot.clone(), false, []);
+    b.add_loop(
+        f_bot,
+        vec![
+            CoedgeSpec {
+                edge: e_b3,
+                reversed: true,
+                pcurve: proj(&pl_bot, Vec3::ZERO),
+            },
+            CoedgeSpec {
+                edge: e_b2,
+                reversed: true,
+                pcurve: proj(&pl_bot, Vec3::new(0.0, 20.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_b1,
+                reversed: true,
+                pcurve: proj(&pl_bot, Vec3::new(20.0, 20.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_b0,
+                reversed: true,
+                pcurve: proj(&pl_bot, Vec3::new(20.0, 0.0, 0.0)),
+            },
+        ],
+    );
+
+    let f_front = b.add_face(front_surf.clone(), false, []);
+    b.add_loop(
+        f_front,
+        vec![
+            CoedgeSpec {
+                edge: e_b0,
+                reversed: false,
+                pcurve: proj(&front_surf, Vec3::ZERO),
+            },
+            CoedgeSpec {
+                edge: e_v1,
+                reversed: false,
+                pcurve: proj(&front_surf, Vec3::new(20.0, 0.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_t0,
+                reversed: true,
+                pcurve: pc_front.clone(),
+            },
+            CoedgeSpec {
+                edge: e_v0,
+                reversed: true,
+                pcurve: proj(&front_surf, Vec3::new(0.0, 0.0, 10.0)),
+            },
+        ],
+    );
+
+    let pl_right = Surface::Plane(crate::geom::Plane {
+        frame: Frame::new(Vec3::new(20.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap(),
+    });
+    let f_right = b.add_face(pl_right.clone(), false, []);
+    b.add_loop(
+        f_right,
+        vec![
+            CoedgeSpec {
+                edge: e_b1,
+                reversed: false,
+                pcurve: proj(&pl_right, Vec3::new(20.0, 0.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_v2,
+                reversed: false,
+                pcurve: proj(&pl_right, Vec3::new(20.0, 20.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_t1,
+                reversed: true,
+                pcurve: proj(&pl_right, Vec3::new(20.0, 20.0, 10.0)),
+            },
+            CoedgeSpec {
+                edge: e_v1,
+                reversed: true,
+                pcurve: proj(&pl_right, Vec3::new(20.0, 0.0, 10.0)),
+            },
+        ],
+    );
+
+    let pl_back = Surface::Plane(crate::geom::Plane {
+        frame: Frame::new(Vec3::new(20.0, 20.0, 0.0), Vec3::Y, -Vec3::X).unwrap(),
+    });
+    let f_back = b.add_face(pl_back.clone(), false, []);
+    b.add_loop(
+        f_back,
+        vec![
+            CoedgeSpec {
+                edge: e_b2,
+                reversed: false,
+                pcurve: proj(&pl_back, Vec3::new(20.0, 20.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_v3,
+                reversed: false,
+                pcurve: proj(&pl_back, Vec3::new(0.0, 20.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_t2,
+                reversed: true,
+                pcurve: proj(&pl_back, Vec3::new(0.0, 20.0, 10.0)),
+            },
+            CoedgeSpec {
+                edge: e_v2,
+                reversed: true,
+                pcurve: proj(&pl_back, Vec3::new(20.0, 20.0, 10.0)),
+            },
+        ],
+    );
+
+    let pl_left = Surface::Plane(crate::geom::Plane {
+        frame: Frame::new(Vec3::new(0.0, 20.0, 0.0), -Vec3::X, -Vec3::Y).unwrap(),
+    });
+    let f_left = b.add_face(pl_left.clone(), false, []);
+    b.add_loop(
+        f_left,
+        vec![
+            CoedgeSpec {
+                edge: e_b3,
+                reversed: false,
+                pcurve: proj(&pl_left, Vec3::new(0.0, 20.0, 0.0)),
+            },
+            CoedgeSpec {
+                edge: e_v0,
+                reversed: false,
+                pcurve: proj(&pl_left, Vec3::ZERO),
+            },
+            CoedgeSpec {
+                edge: e_t3,
+                reversed: true,
+                pcurve: proj(&pl_left, Vec3::new(0.0, 0.0, 10.0)),
+            },
+            CoedgeSpec {
+                edge: e_v3,
+                reversed: true,
+                pcurve: proj(&pl_left, Vec3::new(0.0, 20.0, 10.0)),
+            },
+        ],
+    );
+
+    let f_top = b.add_face(top_surf.clone(), false, []);
+    b.add_loop(
+        f_top,
+        vec![
+            CoedgeSpec {
+                edge: e_t0,
+                reversed: false,
+                pcurve: pc_top.clone(),
+            },
+            CoedgeSpec {
+                edge: e_t1,
+                reversed: false,
+                pcurve: proj(&top_surf, Vec3::new(20.0, 0.0, 10.0)),
+            },
+            CoedgeSpec {
+                edge: e_t2,
+                reversed: false,
+                pcurve: proj(&top_surf, Vec3::new(20.0, 20.0, 10.0)),
+            },
+            CoedgeSpec {
+                edge: e_t3,
+                reversed: false,
+                pcurve: proj(&top_surf, Vec3::new(0.0, 20.0, 10.0)),
+            },
+        ],
+    );
+
+    let sh = b.add_shell(vec![f_bot, f_front, f_right, f_back, f_left, f_top]);
+    b.add_solid(vec![sh]);
+    b.pair_radial();
+    assert_eq!(check::check(&b), []);
+
+    let base_step = write(&b, "loose_dome").unwrap();
+    // Test as an external STEP file under BOTH tight (`1.E-7`) and loose (`5.E-2`) header uncertainty!
+    for stated in ["1.E-7", "5.E-2"] {
+        let external_step = base_step
+            .replace("'springrep'", "'external-exporter'")
+            .replace(
+                "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.045)",
+                &format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({stated})"),
+            );
+        let imp = read_with(
+            external_step.as_bytes(),
+            "stock",
+            &ReadOptions::default().preserve(true),
+        )
+        .unwrap();
+        assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+        assert!(imp.healed.is_empty(), "must not heal: {:?}", imp.healed);
+        assert!(
+            imp.refitted_edges.is_empty(),
+            "must not refit any edge: {:?}",
+            imp.refitted_edges
+        );
+
+        // Verify the perturbed vertex v4_pt, the 3D loose B-spline control points, and both 2D
+        // trimming pcurves survive import AND re-export with 0.0 mm movement!
+        let resaved = write(&imp.brep, "resaved").unwrap();
+        let reread = read_with(
+            resaved.as_bytes(),
+            "reread",
+            &ReadOptions::default().preserve(true),
+        )
+        .unwrap();
+        assert!(
+            reread
+                .brep
+                .vertex_ids()
+                .any(|vid| reread.brep.vertex(vid).point.dist(v4_pt) <= 1e-12),
+            "loose vertex moved under stated={stated}"
+        );
+        let kept_edge = reread
+            .brep
+            .edge_ids()
+            .find(|&eid| match reread.brep.edge(eid).curve.as_ref() {
+                Some(Curve::Nurbs(n)) => {
+                    n.control_points().len() == 3
+                        && n.control_points()[1].dist(loose_ctrl[1]) <= 1e-12
+                }
+                Some(Curve::BSpline(s)) => {
+                    s.control_points().len() == 3
+                        && s.control_points()[1].dist(loose_ctrl[1]) <= 1e-12
+                }
+                _ => false,
+            })
+            .expect("untouched loose B-spline edge control points must be preserved verbatim");
+        assert_eq!(reread.brep.edge(kept_edge).range, (0.0, 1.0));
+        let uses = reread.brep.edge_uses(kept_edge);
+        assert_eq!(uses.len(), 2);
+        let has_pc_top = uses
+            .iter()
+            .any(|&cid| match &reread.brep.coedge(cid).pcurve {
+                PCurve::Spline { uv } => {
+                    uv.control_points()[1].dist(Vec3::new(0.5, 0.0008, 0.0)) <= 1e-12
+                }
+                _ => false,
+            });
+        let has_pc_front = uses
+            .iter()
+            .any(|&cid| match &reread.brep.coedge(cid).pcurve {
+                PCurve::Spline { uv } => {
+                    uv.control_points()[1].dist(Vec3::new(0.5, 0.9985, 0.0)) <= 1e-12
+                }
+                _ => false,
+            });
+        assert!(
+            has_pc_top && has_pc_front,
+            "2D trimming pcurves must be preserved verbatim"
+        );
+
+        // Selective feature edit: drill a hole near the back face (x = 14, y = 15) and verify the
+        // untouched front-top freeform edge and vertex STILL have 0.0 mm movement!
+        let cutter = crate::primitive::cylinder(
+            &Frame::new(Vec3::new(14.0, 15.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+            2.5,
+            20.0,
+            "hole",
+        )
+        .unwrap();
+        let edited = crate::boolean::difference(&imp.brep, &cutter).unwrap();
+        assert_eq!(check::check(&edited), []);
+        let edited_step = write(&edited, "edited").unwrap();
+        let edited_read = read_with(
+            edited_step.as_bytes(),
+            "edited",
+            &ReadOptions::default().preserve(true),
+        )
+        .unwrap();
+        assert!(
+            edited_read
+                .brep
+                .vertex_ids()
+                .any(|vid| edited_read.brep.vertex(vid).point.dist(v4_pt) <= 1e-12),
+            "untouched vertex moved during selective boolean edit"
+        );
+        assert!(
+            edited_read.brep.edge_ids().any(|eid| {
+                match edited_read.brep.edge(eid).curve.as_ref() {
+                    Some(Curve::Nurbs(n)) => {
+                        n.control_points().len() == 3
+                            && n.control_points()[1].dist(loose_ctrl[1]) <= 1e-12
+                    }
+                    Some(Curve::BSpline(s)) => {
+                        s.control_points().len() == 3
+                            && s.control_points()[1].dist(loose_ctrl[1]) <= 1e-12
+                    }
+                    _ => false,
+                }
+            }),
+            "untouched freeform edge moved during selective boolean edit"
+        );
+    }
+}
+
+#[test]
+fn preserve_read_reports_refitted_edge_when_short_neighbour_forces_refit() {
+    use super::part21::Param;
+    // Build a clean stepped block with a 0.04 mm short step edge meeting a 10 mm edge, write to
+    // STEP as an external file, and replace the 10 mm edge's LINE with a B_SPLINE_CURVE bowing
+    // 0.020 mm off both planes (1.5 * 0.020 = 0.030 mm > 0.25 * 0.04 = 0.010 mm, forcing a refit!).
+    let base = crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 5.0), "b").unwrap();
+    let step_cut = crate::primitive::block(
+        &Frame::new(Vec3::new(-1.0, 0.04, 2.5), Vec3::Z, Vec3::X).unwrap(),
+        Vec3::new(12.0, 12.0, 5.0),
+        "c",
+    )
+    .unwrap();
+    let stepped = crate::boolean::difference(&base, &step_cut).unwrap();
+    let step_text = write(&stepped, "stepped")
+        .unwrap()
+        .replace("'springrep'", "'external-exporter'");
+    // Find the EDGE_CURVE running from (0, 0.04, 5.0) to (10, 0.04, 5.0) — which directly meets
+    // the 0.04 mm short top edge (0, 0, 5.0) -> (0, 0.04, 5.0) — and swap its 3D curve for a
+    // bowed quadratic B-spline bowing 0.020 mm in +Y (control point y = 0.08 at midpoint).
+    let parsed = super::part21::parse(step_text.as_bytes()).unwrap();
+    let mut target_ec = None;
+    let mut target_curve_id = None;
+    let pt_coords = |vid: u64| -> Vec3 {
+        let vp = parsed.get(vid).unwrap();
+        let Param::Ref(cp_id) = vp.parts[0].1[1] else {
+            panic!();
+        };
+        let cp = parsed.get(cp_id).unwrap();
+        let Param::List(cs) = &cp.parts[0].1[1] else {
+            panic!();
+        };
+        Vec3::new(
+            cs[0].as_f64().unwrap(),
+            cs[1].as_f64().unwrap(),
+            cs[2].as_f64().unwrap(),
+        )
+    };
+    for ec_id in step_ids(&parsed, "EDGE_CURVE") {
+        let ec = parsed.get(ec_id).unwrap();
+        let (Param::Ref(v1), Param::Ref(v2), Param::Ref(geom_id)) =
+            (&ec.parts[0].1[1], &ec.parts[0].1[2], &ec.parts[0].1[3])
+        else {
+            continue;
+        };
+        let (p1, p2) = (pt_coords(*v1), pt_coords(*v2));
+        let a = Vec3::new(0.0, 0.04, 5.0);
+        let z = Vec3::new(10.0, 0.04, 5.0);
+        if (p1.dist(a) < 1e-6 && p2.dist(z) < 1e-6) || (p1.dist(z) < 1e-6 && p2.dist(a) < 1e-6) {
+            let geom = parsed.get(*geom_id).unwrap();
+            let c3d = if geom.parts[0].0 == "SURFACE_CURVE" {
+                let Param::Ref(cid) = geom.parts[0].1[1] else {
+                    panic!();
+                };
+                cid
+            } else {
+                *geom_id
+            };
+            target_ec = Some((ec_id, p1.dist(z) < 1e-6));
+            target_curve_id = Some(c3d);
+            break;
+        }
+    }
+    let (ec_id, rev) = target_ec.expect("target 10 mm top fin edge");
+    let c3d_id = target_curve_id.unwrap();
+    let max_id = parsed.ids.iter().copied().max().unwrap();
+    let (p_start, p_end) = if rev {
+        ("10.,0.04,5.", "0.,0.06,5.")
+    } else {
+        ("0.,0.06,5.", "10.,0.04,5.")
+    };
+    let extra = format!(
+        "#{p0}=CARTESIAN_POINT('',({p_start}));\n\
+         #{p1}=CARTESIAN_POINT('',(5.,0.06,5.));\n\
+         #{p2}=CARTESIAN_POINT('',({p_end}));\n\
+         #{bs}=B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);\n\
+         ENDSEC;",
+        p0 = max_id + 1,
+        p1 = max_id + 2,
+        p2 = max_id + 3,
+        bs = max_id + 4,
+    );
+    // Replace only the 3D curve reference `#c3d_id` inside SURFACE_CURVE / EDGE_CURVE and append `#bs`
+    // right before the DATA section's final `ENDSEC;`.
+    let mut mutated = step_text.replace(&format!(",#{c3d_id},"), &format!(",#{},", max_id + 4));
+    let end_pos = mutated.rfind("ENDSEC;").unwrap();
+    mutated.replace_range(end_pos..end_pos + "ENDSEC;".len(), &extra);
+    let imp = read_with(
+        mutated.as_bytes(),
+        "stepped",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert_eq!(
+        imp.refitted_edges.len(),
+        1,
+        "only the forced edge should be refitted: {:?}",
+        imp.refitted_edges
+    );
+    let rf = &imp.refitted_edges[0];
+    assert_eq!(rf.edge_step_id, ec_id);
+    assert!(
+        (rf.moved - 0.020).abs() < 2e-3,
+        "expected ~0.020 mm movement, got {:?}",
+        rf
+    );
+}
+
+#[test]
+fn preserve_read_normalizes_shifted_sphere_latitude_pcurves() {
+    // Build a hemisphere (ball intersected with z >= 0), write to STEP as an external file, and
+    // shift every SPHERICAL_SURFACE 2D LINE PCURVE origin's latitude `v` by `-TAU` (-2*pi), which
+    // evaluates to the same 3D sphere points via sin/cos periodicity while lying outside [-pi/2, pi/2].
+    let sph = crate::primitive::sphere(&Frame::WORLD, 10.0, "s").unwrap();
+    let half = crate::primitive::block(
+        &Frame::new(Vec3::new(-15.0, -15.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+        Vec3::new(30.0, 30.0, 15.0),
+        "h",
+    )
+    .unwrap();
+    let hemi = crate::boolean::intersection(&sph, &half).unwrap();
+    let step_text = write(&hemi, "hemi")
+        .unwrap()
+        .replace("'springrep'", "'external-exporter'")
+        // Shift the equator latitude v = 0. on the sphere's 2D LINE pcurve by -TAU (-6.283185307179586).
+        .replace(
+            "CARTESIAN_POINT('',(0.,0.));",
+            "CARTESIAN_POINT('',(0.,-6.283185307179586));",
+        );
+    let imp = read_with(
+        step_text.as_bytes(),
+        "hemi",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert_eq!(check::check(&imp.brep), []);
+}
+
+#[test]
+fn preserve_read_separates_non_adjacent_close_vertex_tolerances() {
+    use super::part21::Param;
+    // Build a U-channel block whose two top inner lip vertices at y = 4.98 and y = 5.02 are
+    // 0.04 mm apart across an open slot (NOT connected by a direct edge — every incident edge is
+    // >= 4.98 mm long!), then bow two long 10 mm edges meeting those two vertices by 0.020 mm each.
+    // Without same-shell close-vertex tolerance separation, preserving both 0.030 mm vertex
+    // tolerances would overlap (0.030 + 0.030 = 0.060 > 0.040 mm) and fail `coincident_vertices`.
+    let base = crate::primitive::block(&Frame::WORLD, Vec3::new(10.0, 10.0, 6.0), "b").unwrap();
+    let slot = crate::primitive::block(
+        &Frame::new(Vec3::new(-1.0, 4.98, 2.0), Vec3::Z, Vec3::X).unwrap(),
+        Vec3::new(12.0, 0.04, 5.0),
+        "slot",
+    )
+    .unwrap();
+    let slotted = crate::boolean::difference(&base, &slot).unwrap();
+    let mut mutated = write(&slotted, "slotted")
+        .unwrap()
+        .replace("'springrep'", "'external-exporter'");
+    let parsed = super::part21::parse(mutated.as_bytes()).unwrap();
+    let pt_coords = |vid: u64| -> Vec3 {
+        let vp = parsed.get(vid).unwrap();
+        let Param::Ref(cp_id) = vp.parts[0].1[1] else {
+            panic!();
+        };
+        let cp = parsed.get(cp_id).unwrap();
+        let Param::List(cs) = &cp.parts[0].1[1] else {
+            panic!();
+        };
+        Vec3::new(
+            cs[0].as_f64().unwrap(),
+            cs[1].as_f64().unwrap(),
+            cs[2].as_f64().unwrap(),
+        )
+    };
+    let mut next_id = parsed.ids.iter().copied().max().unwrap() + 1;
+    let mut extra = String::new();
+    for &y_lip in &[4.98_f64, 5.02_f64] {
+        let a = Vec3::new(0.0, y_lip, 6.0);
+        let z = Vec3::new(10.0, y_lip, 6.0);
+        let (c3d_id, rev) = step_ids(&parsed, "EDGE_CURVE")
+            .into_iter()
+            .find_map(|ec_id| {
+                let ec = parsed.get(ec_id).unwrap();
+                let (Param::Ref(v1), Param::Ref(v2), Param::Ref(geom_id)) =
+                    (&ec.parts[0].1[1], &ec.parts[0].1[2], &ec.parts[0].1[3])
+                else {
+                    return None;
+                };
+                let (p1, p2) = (pt_coords(*v1), pt_coords(*v2));
+                if (p1.dist(a) < 1e-6 && p2.dist(z) < 1e-6)
+                    || (p1.dist(z) < 1e-6 && p2.dist(a) < 1e-6)
+                {
+                    let geom = parsed.get(*geom_id).unwrap();
+                    let cid = if geom.parts[0].0 == "SURFACE_CURVE" {
+                        let Param::Ref(c) = geom.parts[0].1[1] else {
+                            panic!();
+                        };
+                        c
+                    } else {
+                        *geom_id
+                    };
+                    Some((cid, p1.dist(z) < 1e-6))
+                } else {
+                    None
+                }
+            })
+            .expect("lip edge");
+        let dy = if y_lip < 5.0 { -0.022 } else { 0.022 };
+        let y_off = y_lip + dy;
+        let (ps, pe) = if rev {
+            (format!("10.,{y_lip},6."), format!("0.,{y_off},6."))
+        } else {
+            (format!("0.,{y_off},6."), format!("10.,{y_lip},6."))
+        };
+        let (p0, p1, p2, bs) = (next_id, next_id + 1, next_id + 2, next_id + 3);
+        next_id += 4;
+        mutated = mutated.replace(&format!(",#{c3d_id},"), &format!(",#{bs},"));
+        extra += &format!(
+            "#{p0}=CARTESIAN_POINT('',({ps}));\n\
+             #{p1}=CARTESIAN_POINT('',(5.,{y_off},6.));\n\
+             #{p2}=CARTESIAN_POINT('',({pe}));\n\
+             #{bs}=B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);\n"
+        );
+    }
+    extra += "ENDSEC;";
+    let end_pos = mutated.rfind("ENDSEC;").unwrap();
+    mutated.replace_range(end_pos..end_pos + "ENDSEC;".len(), &extra);
+    let imp = read_with(
+        mutated.as_bytes(),
+        "slotted",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert_eq!(check::check(&imp.brep), []);
+    assert_eq!(
+        imp.refitted_edges.len(),
+        2,
+        "both conflicting close-vertex lip edges should be refitted and reported: {:?}",
+        imp.refitted_edges
+    );
 }

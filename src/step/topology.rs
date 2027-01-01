@@ -11,7 +11,7 @@ use super::WRITER;
 use super::geometry::{Geometry, Units};
 use super::heal;
 use super::part21::Param;
-use super::read::EdgeSource;
+use super::read::{EdgeSource, ReadOptions};
 use crate::ctx::Ctx;
 use crate::{
     Error, Result,
@@ -1651,6 +1651,7 @@ struct Builder {
     pcurves: Vec<Vec<(u64, PCurve)>>,
     surface_ids: HashMap<u64, u64>,
     units: Units,
+    preserve: bool,
 }
 
 impl Builder {
@@ -1659,6 +1660,7 @@ impl Builder {
         ranges: &[(f64, f64)],
         replaced: &[usize],
         dropped_pcurves: &[(usize, usize)],
+        preserve: bool,
     ) -> Builder {
         let mut b = Brep::new();
         let vertices: Vec<VertexId> = raw.points.iter().map(|&p| b.add_vertex(p)).collect();
@@ -1699,6 +1701,7 @@ impl Builder {
             pcurves,
             surface_ids: raw.surface_ids.clone(),
             units: raw.units,
+            preserve,
         }
     }
 
@@ -1914,7 +1917,17 @@ impl Builder {
                 .filter(|(id, _)| *id == on)
             {
                 if let Some(track) = file_track(
-                    s, c, pc, ts, pts, first, hint, within, start_tol, self.units,
+                    s,
+                    c,
+                    pc,
+                    ts,
+                    pts,
+                    first,
+                    hint,
+                    within,
+                    start_tol,
+                    self.units,
+                    self.preserve,
                 ) {
                     if coincides_with_twin(uses, acc, k, &track.uvs) {
                         file_slits.push(track);
@@ -2342,13 +2355,72 @@ pub(super) fn remap_pcurve_domain(
 }
 
 /// Converts a STEP 2-D `PCurve` from the file's surface parameter units into kernel `(u, v)`
-/// parameters. On non-`Nurbs` surfaces, only `PCurve::Rational` is lifted so analytic line/conic
-/// pcurve handling stays unchanged.
+/// parameters. On non-`Nurbs` surfaces, `PCurve::Rational` is lifted by default so analytic
+/// line/conic pcurve handling stays unchanged, while `preserve` lifts spline and affine trimming
+/// pcurves on analytic, swept, and revolved surfaces too.
 pub(super) fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Vec<PCurve> {
+    step_pcurve_variants_for(s, pc, units, false)
+}
+
+pub(super) fn valid_surface_uv(s: &Surface, uv: Vec2) -> bool {
+    if !(uv.x.is_finite() && uv.y.is_finite()) {
+        return false;
+    }
+    let in_bounded_curve = |c: &Curve, x: f64| -> bool {
+        if !matches!(c, Curve::BSpline(_) | Curve::Nurbs(_)) || c.period().is_some() {
+            return true;
+        }
+        let (d0, d1) = c.domain();
+        if !(d0.is_finite() && d1.is_finite() && d1 > d0) {
+            return true;
+        }
+        let slack = 0.01 * (d1 - d0).abs().max(1e-6);
+        (d0 - slack..=d1 + slack).contains(&x)
+    };
+    match s {
+        Surface::Sphere(_) => {
+            let lim = std::f64::consts::FRAC_PI_2 + 1e-6;
+            (-lim..=lim).contains(&uv.y)
+        }
+        Surface::Cone(cone) => {
+            cone.radius + uv.y * cone.half_angle.sin() >= -1e-5 * cone.radius.abs().max(1.0)
+        }
+        Surface::Nurbs(n) => {
+            let ((u0, u1), (v0, v1)) = n.domain();
+            let u_ok = n.u_period().is_some() || {
+                let du = 0.01 * (u1 - u0).abs().max(1e-6);
+                (u0 - du..=u1 + du).contains(&uv.x)
+            };
+            let v_ok = n.v_period().is_some() || {
+                let dv = 0.01 * (v1 - v0).abs().max(1e-6);
+                (v0 - dv..=v1 + dv).contains(&uv.y)
+            };
+            u_ok && v_ok
+        }
+        Surface::Extrusion(ext) => in_bounded_curve(&ext.curve, uv.x),
+        Surface::Revolution(rev) => in_bounded_curve(&rev.curve, uv.y),
+        _ => true,
+    }
+}
+
+pub(super) fn step_pcurve_variants_for(
+    s: &Surface,
+    pc: &PCurve,
+    units: Units,
+    preserve: bool,
+) -> Vec<PCurve> {
     if matches!(s, Surface::Nurbs(_)) {
         return vec![pc.clone()];
     }
-    if !matches!(pc, PCurve::Rational { .. }) {
+    let keep = if preserve {
+        matches!(
+            pc,
+            PCurve::Rational { .. } | PCurve::Spline { .. } | PCurve::Affine { .. }
+        )
+    } else {
+        matches!(pc, PCurve::Rational { .. })
+    };
+    if !keep {
         return Vec::new();
     }
     let scale = |su: f64, sv: f64| {
@@ -2383,6 +2455,18 @@ pub(super) fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Ve
         Surface::Nurbs(_) | Surface::Ruled(_) => return Vec::new(),
     };
     let mut out = vec![scale(su, sv)];
+    if preserve && let Surface::Cone(cone) = s {
+        let (sa, ca) = cone.half_angle.sin_cos();
+        if sa.abs() > tol::ANGULAR && ca.abs() > tol::ANGULAR {
+            let v_apex = -cone.radius * ca / sa;
+            out.push(pc.mapped(&|q| Vec2::new(-q.x * su, 2.0 * v_apex - q.y * sv)));
+        }
+    }
+    if preserve && matches!(s, Surface::Sphere(_)) {
+        let tau = std::f64::consts::TAU;
+        out.push(pc.mapped(&|q| Vec2::new(q.x * su, q.y * sv + tau)));
+        out.push(pc.mapped(&|q| Vec2::new(q.x * su, q.y * sv - tau)));
+    }
     if has_angle && (units.angle - 1.0).abs() > 1e-12 {
         let (su_rad, sv_rad) = match s {
             Surface::Sphere(_) | Surface::Torus(_) => (1.0, 1.0),
@@ -2398,6 +2482,18 @@ pub(super) fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Ve
             _ => (1.0, sv),
         };
         out.push(scale(su_rad, sv_rad));
+        if preserve && let Surface::Cone(cone) = s {
+            let (sa, ca) = cone.half_angle.sin_cos();
+            if sa.abs() > tol::ANGULAR && ca.abs() > tol::ANGULAR {
+                let v_apex = -cone.radius * ca / sa;
+                out.push(pc.mapped(&|q| Vec2::new(-q.x * su_rad, 2.0 * v_apex - q.y * sv_rad)));
+            }
+        }
+        if preserve && matches!(s, Surface::Sphere(_)) {
+            let tau = std::f64::consts::TAU;
+            out.push(pc.mapped(&|q| Vec2::new(q.x * su_rad, q.y * sv_rad + tau)));
+            out.push(pc.mapped(&|q| Vec2::new(q.x * su_rad, q.y * sv_rad - tau)));
+        }
     }
     out
 }
@@ -2445,7 +2541,7 @@ fn eval_file_track(
         }
     }
     let on = |t: f64, want: Point3| {
-        let uv = at(t).map(|q| q + d)?;
+        let uv = at(t).map(|q| q + d).filter(|&uv| valid_surface_uv(s, uv))?;
         let got = s.eval(uv.x, uv.y);
         tol::within(got.dist(want), within, want).then_some(uv)
     };
@@ -2484,10 +2580,11 @@ fn file_track(
     within: f64,
     start_tol: f64,
     units: Units,
+    preserve: bool,
 ) -> Option<Track> {
     let t_min = ts[0].min(*ts.last()?);
     let t_max = ts[0].max(*ts.last()?);
-    for variant in step_pcurve_variants(s, pc, units) {
+    for variant in step_pcurve_variants_for(s, pc, units, preserve) {
         if let Some(tr) = eval_file_track(s, c, &variant, ts, pts, first, hint, within, start_tol) {
             return Some(tr);
         }
@@ -2518,17 +2615,19 @@ pub(super) type ReadSolid = (
     EdgeVertexSources,
     Vec<(usize, heal::Healed)>,
     Vec<(usize, usize)>,
+    Vec<(usize, heal::RawRefittedEdge)>,
 );
 
 /// A solid read from some of a solid's shells, its faces' STEP ids and names in order, its edges'
-/// and vertices' sources, how far healing moved its geometry, and the faces whose bounds it read
-/// against the file's flags.
+/// and vertices' sources, how far healing moved its geometry, the faces whose bounds it read
+/// against the file's flags, and any edges refitted or collapsed during a preserving read.
 type Shells = (
     Brep,
     Vec<(u64, String)>,
     EdgeVertexSources,
     Option<heal::Healed>,
     Vec<(usize, usize)>,
+    Vec<heal::RawRefittedEdge>,
 );
 
 /// The larger of two movements.
@@ -2946,7 +3045,7 @@ fn replacing_one_half_of_a_split_edge_keeps_the_other_halfs_pcurves() {
         raw.pcurves.insert(7, images.clone());
         split_read_edge(&mut raw, 0, 1.);
         let t = heal::tolerate(&Ctx::NONE, &mut raw, Some(tol::LINEAR)).unwrap();
-        let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves);
+        let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves, false);
         assert!(builder.pcurves[lifted].is_empty());
         assert_eq!(builder.pcurves[1 - lifted], images);
     }
@@ -2985,7 +3084,7 @@ fn dropping_one_pcurve_keeps_other_pcurves_on_the_same_edge() {
         },
     );
     raw.pcurves.insert(7, vec![keep.clone(), drop]);
-    let builder = Builder::new(&raw, &[(0.0, 1.0)], &[], &[(0, 1)]);
+    let builder = Builder::new(&raw, &[(0.0, 1.0)], &[], &[(0, 1)], false);
     assert_eq!(builder.pcurves[0], vec![keep]);
 }
 
@@ -3080,7 +3179,7 @@ fn splitting_a_tolerant_edge_keeps_its_pcurve_choices_in_builder() {
 
     let t = heal::tolerate(&Ctx::NONE, &mut raw, Some(0.01)).unwrap();
     assert_eq!(raw.edges.len(), 3);
-    let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves);
+    let builder = Builder::new(&raw, &t.ranges, &t.replaced, &t.dropped_pcurves, false);
     assert_eq!(builder.pcurves[0], vec![(102, tight_pc.clone())]);
     assert_eq!(builder.pcurves[2], vec![(102, tight_pc)]);
 }
@@ -3452,7 +3551,12 @@ fn agree_senses(raw: &mut Raw) -> Result<Vec<(usize, usize)>> {
 /// outer shell and often touching it, or passing through it. Such shells bound no solid, and the
 /// solid is refused, naming the voids outside: read as bodies of their own they would turn material
 /// the file takes away into material it adds.
-pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Result<ReadSolid> {
+pub(super) fn solid(
+    ctx: &Ctx,
+    geo: &mut Geometry,
+    id: u64,
+    options: ReadOptions,
+) -> Result<ReadSolid> {
     if geo
         .file
         .get(id)
@@ -3460,7 +3564,14 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     {
         return tessellated(geo, id).map(|b| {
             let names = vec![(0, String::new()); b.face_count()];
-            (b, names, (Vec::new(), Vec::new()), Vec::new(), Vec::new())
+            (
+                b,
+                names,
+                (Vec::new(), Vec::new()),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         });
     }
     let units = geo.units();
@@ -3480,19 +3591,21 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
     let uncertainty = rd.geo.uncertainty();
     let ours = rd.geo.file.originating_system() == Some(WRITER);
     let raw = without_split(rd.raw, &rd.splits);
-    let read = |raw: Raw| built(ctx, raw, uncertainty, ours, strict);
+    let read = |raw: Raw| built(ctx, raw, uncertainty, ours, options);
     let first = |healed: Option<heal::Healed>| healed.map(|h| (0, h)).into_iter().collect();
+    let first_refits = |rs: Vec<heal::RawRefittedEdge>| rs.into_iter().map(|r| (0, r)).collect();
     if raw.shells.len() == 1 {
-        return read(raw)
-            .map(|(b, names, sources, healed, turned)| (b, names, sources, first(healed), turned));
+        return read(raw).map(|(b, names, sources, healed, turned, refitted)| {
+            (
+                b,
+                names,
+                sources,
+                first(healed),
+                turned,
+                first_refits(refitted),
+            )
+        });
     }
-    // A void lies inside the outer shell, so one with a point outside it, beyond the tolerance, is
-    // no void: it lies beside the outer shell, touching it or not, or passes through it, as one
-    // body of a compound does through another. Read as voids, such shells make edges four faces
-    // use where they touch, or a solid that passes through itself where they cross. Each void is
-    // placed against the outer shell of the solid read whole, or, where that read is rejected, of
-    // the outer shell read alone; a solid whose voids all lie inside is read once, and one with a
-    // void outside is refused.
     let whole = read(raw.clone());
     let against = |b: &Brep, faces: &[FaceId]| -> Vec<usize> {
         (1..raw.shells.len())
@@ -3500,7 +3613,7 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
             .collect()
     };
     let outside = match &whole {
-        Ok((b, names, _, _, _)) => {
+        Ok((b, names, _, _, _, _)) => {
             let ids: HashSet<u64> = raw.shells[0].iter().map(|&f| raw.faces[f].id).collect();
             let faces: Vec<FaceId> = b
                 .face_ids()
@@ -3510,12 +3623,20 @@ pub(super) fn solid(ctx: &Ctx, geo: &mut Geometry, id: u64, strict: bool) -> Res
         }
         Err(_) => read(shells_of(&raw, &[0])).map_or_else(
             |_| Vec::new(),
-            |(b, _, _, _, _)| against(&b, &b.face_ids().collect::<Vec<_>>()),
+            |(b, _, _, _, _, _)| against(&b, &b.face_ids().collect::<Vec<_>>()),
         ),
     };
     if outside.is_empty() {
-        return whole
-            .map(|(b, names, sources, healed, turned)| (b, names, sources, first(healed), turned));
+        return whole.map(|(b, names, sources, healed, turned, refitted)| {
+            (
+                b,
+                names,
+                sources,
+                first(healed),
+                turned,
+                first_refits(refitted),
+            )
+        });
     }
     // Its shells bound no solid: a void outside them takes away material the solid never held,
     // and read as a body of its own it would add material the file takes away.
@@ -3651,7 +3772,7 @@ pub(super) fn faces_of(text: &[u8]) -> Result<Brep> {
     }
     let mut raw = own_nappes(without_split(rd.raw, &rd.splits))?;
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut bld = Builder::new(&raw, &ranges, &[], &[]);
+    let mut bld = Builder::new(&raw, &ranges, &[], &[], false);
     for f in &raw.faces {
         bld.face(f)?;
     }
@@ -3687,8 +3808,10 @@ fn built(
     raw: Raw,
     uncertainty: Option<f64>,
     ours: bool,
-    strict: bool,
+    options: ReadOptions,
 ) -> Result<Shells> {
+    let strict = options.strict;
+    let preserve = options.preserve;
     let mut file = own_nappes(join_contacts(raw))?;
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
@@ -3728,7 +3851,122 @@ fn built(
         // A file that agrees with itself is left exactly as it is.
         let mut raw = file.clone();
         let (ranges, _) = heal::heal(&mut raw)?;
-        return assemble(ctx, &raw, &ranges, None).map(|b| (b, names(), sources(), None, turned));
+        return assemble(ctx, &raw, &ranges, None, false)
+            .map(|b| (b, names(), sources(), None, turned, Vec::new()));
+    }
+    let within = uncertainty.filter(|&u| u > tol::LINEAR);
+    let mut memo = heal::Held::default();
+    if preserve && !only_loose() {
+        let try_preserve = |repair_topology: bool, reason: &str| -> Result<Shells> {
+            let mut raw = file.clone();
+            let t = heal::tolerate_with(ctx, &mut raw, within, true, repair_topology)
+                .map_err(Error::InvalidInput)?;
+            let face_names = names_of(&raw);
+            let face_turned = remap_turned(&t.face_origin);
+            let b = assemble(ctx, &raw, &t.ranges, Some(&t), true)?;
+            let refitted = heal::measure_refitted_edges(&file, &raw, &t.ranges, reason);
+            Ok((
+                b,
+                face_names,
+                sources_of(&raw),
+                t.moved,
+                face_turned,
+                refitted,
+            ))
+        };
+        let verbatim_err = match try_preserve(false, "gap exceeded quarter of adjacent short edge")
+        {
+            Ok(ok) => return Ok(ok),
+            Err(e) => {
+                ctx.poll()?;
+                e
+            }
+        };
+        let repaired_err = match try_preserve(
+            true,
+            "repaired local boundary defect or short-edge tolerance conflict",
+        ) {
+            Ok(ok) => return Ok(ok),
+            Err(e) => {
+                ctx.poll()?;
+                e
+            }
+        };
+        let mut raw_exact = file.clone();
+        let exact_err = match heal::heal_remembering(ctx, &mut raw_exact, &mut memo).and_then(
+            |(ranges, healed)| {
+                assemble(ctx, &raw_exact, &ranges, None, true).map(|b| (b, ranges, healed))
+            },
+        ) {
+            Ok((b, ranges, healed)) => {
+                let refitted = heal::measure_refitted_edges(
+                    &file,
+                    &raw_exact,
+                    &ranges,
+                    "healed to close solid",
+                );
+                return Ok((b, names(), sources(), healed, turned, refitted));
+            }
+            Err(e) => {
+                ctx.poll()?;
+                e
+            }
+        };
+        let mut loose = file.clone();
+        let healed = heal::heal_loosely(ctx, &mut loose, &mut memo)?;
+        let mut raw_loose = loose.clone();
+        match heal::tolerate_with(ctx, &mut raw_loose, within, true, true)
+            .map_err(Error::InvalidInput)
+            .and_then(|t| {
+                let face_names = names_of(&raw_loose);
+                let face_turned = remap_turned(&t.face_origin);
+                assemble(ctx, &raw_loose, &t.ranges, Some(&t), true).map(|b| {
+                    let refitted = heal::measure_refitted_edges(
+                        &file,
+                        &raw_loose,
+                        &t.ranges,
+                        "healed loosely to close solid",
+                    );
+                    (
+                        b,
+                        face_names,
+                        sources_of(&raw_loose),
+                        farther(healed.clone(), t.moved),
+                        face_turned,
+                        refitted,
+                    )
+                })
+            }) {
+            Ok(ok) => return Ok(ok),
+            Err(loose_err) => {
+                ctx.poll()?;
+                for (cand, pre_healed, reason) in [
+                    (&file, None, "refitted to resolve tolerance conflict"),
+                    (&loose, healed, "healed loosely to close solid"),
+                ] {
+                    let mut raw_fb = cand.clone();
+                    if let Ok(t) = heal::tolerate(ctx, &mut raw_fb, within) {
+                        let face_names = names_of(&raw_fb);
+                        let face_turned = remap_turned(&t.face_origin);
+                        if let Ok(b) = assemble(ctx, &raw_fb, &t.ranges, Some(&t), false) {
+                            let refitted =
+                                heal::measure_refitted_edges(&file, &raw_fb, &t.ranges, reason);
+                            return Ok((
+                                b,
+                                face_names,
+                                sources_of(&raw_fb),
+                                farther(pre_healed, t.moved),
+                                face_turned,
+                                refitted,
+                            ));
+                        }
+                    }
+                }
+                return Err(Error::InvalidInput(format!(
+                    "{exact_err}; kept verbatim: {verbatim_err}; kept with local repair: {repaired_err}; healed loosely: {loose_err}"
+                )));
+            }
+        }
     }
     // Count face-coedge uses in `file` that carry a supported 2-D `PCurve::Rational` so an exact
     // read with `within = tol::LINEAR` does not silently discard sub-uncertainty rational pcurves
@@ -3762,7 +4000,6 @@ fn built(
             .count()
     };
     // What healing found where faces touch, for each time it is tried.
-    let mut memo = heal::Held::default();
     let mut exact = || {
         let mut raw = file.clone();
         let had_rational = raw
@@ -3786,13 +4023,12 @@ fn built(
                 file.faces.iter().zip(&raw.faces).any(|(a, b)| {
                     matches!(&a.surface, Surface::Nurbs(_)) && a.surface != b.surface
                 });
-            assemble(ctx, &raw, &ranges, None).map(|b| {
+            assemble(ctx, &raw, &ranges, None, false).map(|b| {
                 let kept_pc = rational_pcurve_count(&b);
                 (b, healed, lost_rational || moved_nurbs, kept_pc)
             })
         })
     };
-    let within = uncertainty.filter(|&u| u > tol::LINEAR);
     // This kernel states an uncertainty above its own only for geometry it kept with local
     // tolerances, which a read of its file keeps too rather than healing within them; it heals
     // only if that fails.
@@ -3814,7 +4050,7 @@ fn built(
                             && healed.as_ref().is_none_or(|h| h.moved <= w)
                     }) =>
             {
-                return Ok((b, names(), sources(), healed, turned));
+                return Ok((b, names(), sources(), healed, turned, Vec::new()));
             }
             Ok((b, healed, altered_nurbs, kept_pc)) => {
                 if let Some(w) = within {
@@ -3839,7 +4075,7 @@ fn built(
             .and_then(|t| {
                 let face_names = names_of(&raw);
                 let face_turned = remap_turned(&t.face_origin);
-                assemble(ctx, &raw, &t.ranges, Some(&t))
+                assemble(ctx, &raw, &t.ranges, Some(&t), false)
                     .map(|b| (b, face_names, sources_of(&raw), t.moved, face_turned))
                     .map_err(|e| format!("kept as the file has it, with local tolerances: {e}"))
             })
@@ -3852,7 +4088,7 @@ fn built(
             {
                 String::from("kept no additional rational pcurves")
             } else {
-                return Ok((b, face_names, srcs, moved, face_turned));
+                return Ok((b, face_names, srcs, moved, face_turned, Vec::new()));
             }
         }
         Ok(_) => String::from("kept as the file has it, which the test sets aside"),
@@ -3860,7 +4096,9 @@ fn built(
     };
     ctx.poll()?;
     match why.unwrap_or_else(exact) {
-        Ok((b, healed, _, _)) if !only_loose() => Ok((b, names(), sources(), healed, turned)),
+        Ok((b, healed, _, _)) if !only_loose() => {
+            Ok((b, names(), sources(), healed, turned, Vec::new()))
+        }
         last => {
             let e = last.err().map_or_else(
                 || String::from("healed, which the test sets aside"),
@@ -3873,7 +4111,14 @@ fn built(
             // [`heal::MAX_HEAL`] refuses one.
             let l = match tolerant(&loose) {
                 Ok((b, face_names, srcs, moved, face_turned)) => {
-                    return Ok((b, face_names, srcs, farther(healed, moved), face_turned));
+                    return Ok((
+                        b,
+                        face_names,
+                        srcs,
+                        farther(healed, moved),
+                        face_turned,
+                        Vec::new(),
+                    ));
                 }
                 Err(l) => l,
             };
@@ -3891,12 +4136,18 @@ fn assemble(
     raw: &Raw,
     ranges: &[(f64, f64)],
     tolerated: Option<&heal::Tolerated>,
+    preserve: bool,
 ) -> Result<Brep> {
-    let mut b = build(raw, ranges, tolerated)?;
+    let mut b = build(raw, ranges, tolerated, preserve)?;
+    let hold_cap = if preserve {
+        Some(raw.stated.unwrap_or(0.0).max(heal::MAX_HEAL))
+    } else {
+        raw.stated
+    };
     if tolerated.is_some()
-        && let Some(stated) = raw.stated
+        && let Some(cap) = hold_cap
     {
-        hold_images(&mut b, stated);
+        hold_images(&mut b, cap);
     }
     let refused = |issues: Vec<check::Issue>| {
         Error::InvalidResult(issues.into_iter().map(|i| i.to_string()).collect())
@@ -3928,9 +4179,9 @@ fn assemble(
             for fi in fis {
                 fixed.faces[fi].reversed = !fixed.faces[fi].reversed;
             }
-            if let Ok(mut b2) = build(&fixed, ranges, tolerated) {
-                if let Some(stated) = fixed.stated {
-                    hold_images(&mut b2, stated);
+            if let Ok(mut b2) = build(&fixed, ranges, tolerated, preserve) {
+                if let Some(cap) = hold_cap {
+                    hold_images(&mut b2, cap);
                 }
                 let issues2 = check::check_oriented(&b2);
                 if issues2.is_empty() {
@@ -3949,7 +4200,12 @@ fn assemble(
     // inside out: a shell is the way the volume it encloses says, outer positive, void negative.
     let turned = check::turned_shells(ctx, &b)?;
     if !turned.is_empty() {
-        b = build(&turned_round(raw, &turned), ranges, tolerated)?;
+        b = build(&turned_round(raw, &turned), ranges, tolerated, preserve)?;
+        if tolerated.is_some()
+            && let Some(cap) = hold_cap
+        {
+            hold_images(&mut b, cap);
+        }
         // The check integrates over the new arena's faces afresh: here, where a cancel stops it,
         // and its memos then keep what the check asks for.
         check::turned_shells(ctx, &b)?;
@@ -3980,6 +4236,50 @@ fn hold_images(b: &mut Brep, stated: f64) {
         for v in [edge.start, edge.end] {
             let least = shortest.entry(v).or_insert(f64::INFINITY);
             *least = least.min(length);
+        }
+    }
+    // Keep any raised vertex tolerances strictly below half the distance to other vertices in the
+    // same shell so `hold_images` never turns distinct nearby vertices into coincident ones.
+    let max_vtol = b
+        .vertex_ids()
+        .map(|v| b.vertex_tolerance(v))
+        .fold(tol::LINEAR, f64::max)
+        .max(stated)
+        .max(heal::MAX_HEAL);
+    let reach = 2.0 * max_vtol;
+    for sh in b.shell_ids() {
+        let mut vs: Vec<VertexId> = Vec::new();
+        for &f in &b.shell(sh).faces {
+            for &lp in &b.face(f).loops {
+                for &co in &b.lp(lp).coedges {
+                    let ed = b.edge(b.coedge(co).edge);
+                    vs.push(ed.start);
+                    vs.push(ed.end);
+                }
+            }
+        }
+        vs.sort_by_key(|v| v.index());
+        vs.dedup();
+        vs.sort_by(|&a, &c| b.vertex(a).point.x.total_cmp(&b.vertex(c).point.x));
+        for (i, &va) in vs.iter().enumerate() {
+            let pa = b.vertex(va).point;
+            if !(pa.x.is_finite() && pa.y.is_finite() && pa.z.is_finite()) {
+                continue;
+            }
+            for &vb in &vs[i + 1..] {
+                let pb = b.vertex(vb).point;
+                if pb.x - pa.x > reach {
+                    break;
+                }
+                let d = pa.dist(pb);
+                if d > tol::LINEAR {
+                    let cap = (0.45 / heal::MAX_SHARE) * d;
+                    *shortest.entry(va).or_insert(f64::INFINITY) =
+                        shortest.get(&va).copied().unwrap_or(f64::INFINITY).min(cap);
+                    *shortest.entry(vb).or_insert(f64::INFINITY) =
+                        shortest.get(&vb).copied().unwrap_or(f64::INFINITY).min(cap);
+                }
+            }
         }
     }
     let room = |length: Option<&f64>| heal::MAX_SHARE * length.copied().unwrap_or(f64::INFINITY);
@@ -4017,8 +4317,13 @@ fn turned_round(raw: &Raw, turned: &[(SolidId, ShellId, bool)]) -> Raw {
 }
 
 /// The arena of a solid read as `raw`, as the file orients it, unchecked.
-fn build(raw: &Raw, ranges: &[(f64, f64)], tolerated: Option<&heal::Tolerated>) -> Result<Brep> {
-    let (mut b, shells) = build_shells(raw, ranges, tolerated)?;
+fn build(
+    raw: &Raw,
+    ranges: &[(f64, f64)],
+    tolerated: Option<&heal::Tolerated>,
+    preserve: bool,
+) -> Result<Brep> {
+    let (mut b, shells) = build_shells(raw, ranges, tolerated, preserve)?;
     b.add_solid(shells);
     // A solid that touches itself along an edge uses it four times; the file does not say which
     // faces pair across the material there, the faces round it do.
@@ -4032,12 +4337,14 @@ fn build_shells(
     raw: &Raw,
     ranges: &[(f64, f64)],
     tolerated: Option<&heal::Tolerated>,
+    preserve: bool,
 ) -> Result<(Brep, Vec<ShellId>)> {
     let mut bld = Builder::new(
         raw,
         ranges,
         tolerated.map_or(&[], |t| &t.replaced),
         tolerated.map_or(&[], |t| &t.dropped_pcurves),
+        preserve,
     );
     for (&v, &x) in &raw.held {
         bld.b.set_vertex_tolerance(bld.vertices[v], x);
@@ -4249,7 +4556,7 @@ pub(super) fn sew(ctx: &Ctx, geo: &mut Geometry, tolerance: f64) -> Result<Brep>
 /// polling `ctx` as it goes.
 fn sew_raw(ctx: &Ctx, raw: Raw, tolerance: f64) -> Result<Brep> {
     let (raw, ranges) = joined(ctx, raw, tolerance)?;
-    assemble(ctx, &raw, &ranges, None)
+    assemble(ctx, &raw, &ranges, None, false)
 }
 
 /// The faces of `raw`, each with its own vertices and edges, in one shell: points within
@@ -4536,7 +4843,7 @@ pub(crate) fn rebuilt(
         );
     }
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None)?;
+    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None, false)?;
     for (g, &f) in out.face_ids().collect::<Vec<_>>().into_iter().zip(&faces) {
         out.set_face_names(g, b.face(f).names.clone());
     }
@@ -4625,7 +4932,7 @@ pub(crate) fn parts_of(b: &Brep) -> Result<Parts> {
 pub(crate) fn solid_of(parts: &Parts) -> Result<Brep> {
     let (mut raw, order) = raw_of(parts);
     let (ranges, _) = heal::heal(&mut raw)?;
-    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None)?;
+    let mut out = assemble(&Ctx::NONE, &raw, &ranges, None, false)?;
     named(&mut out, parts, &order);
     Ok(out)
 }
@@ -4645,7 +4952,7 @@ pub(crate) fn sewn(ctx: &Ctx, parts: &Parts, tolerance: f64) -> Result<Brep> {
 pub(crate) fn sewn_sheet(ctx: &Ctx, parts: &Parts, tolerance: f64) -> Result<Brep> {
     let (raw, order) = raw_of(parts);
     let (raw, ranges) = joined(ctx, raw, tolerance)?;
-    let (mut out, _) = build_shells(&raw, &ranges, None)?;
+    let (mut out, _) = build_shells(&raw, &ranges, None, false)?;
     rejoin(&mut out);
     named(&mut out, parts, &order);
     let issues = check::check_sheet_in(ctx, &out)?;
