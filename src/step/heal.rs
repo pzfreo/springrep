@@ -1825,12 +1825,17 @@ fn file_distance(
 /// to the file's own accuracy, and the edge's tolerance taken from it lets the read keep it. On
 /// non-`Nurbs` surfaces, `PCurve::Rational` variants are checked through `step_pcurve_variants` so
 /// sub-uncertainty rational pcurves on analytic/swept/revolved faces keep their edge tolerance.
-/// Upper bound on 3-D edge-to-surface gaps kept without refitting under `preserve`: when the file
-/// explicitly declares a coarse uncertainty (`>= 1e-2 mm`, such as `0.01` or `0.02 mm`), honour
-/// that bound (capped at [`MAX_HEAL`]) so a single out-of-spec outlier edge does not inflate the
-/// whole solid's exported global uncertainty; when the header is unstated or writes a nominal fine
-/// default (`< 1e-2 mm`, such as `1e-7` or `2e-4`), allow up to [`MAX_HEAL`].
-fn preserve_tolerance_cap(stated: Option<f64>) -> f64 {
+/// Upper bound on 3-D edge-to-surface gaps kept without refitting under `preserve`: files written
+/// by `springrep` itself (`ours`) honour their own recorded uncertainty uncapped so wide-tolerance
+/// exports round-trip idempotently; external files declaring an explicit coarse uncertainty
+/// (`>= 1e-2 mm`, such as `0.01` or `0.02 mm`) honour that bound (capped at [`MAX_HEAL`]) so a
+/// single out-of-spec outlier edge does not inflate the whole solid's exported global uncertainty;
+/// when the header is unstated or writes a nominal fine default (`< 1e-2 mm`, such as `1e-7` or
+/// `2e-4`), allow up to [`MAX_HEAL`].
+fn preserve_tolerance_cap(stated: Option<f64>, ours: bool) -> f64 {
+    if ours {
+        return stated.unwrap_or(MAX_HEAL).max(MAX_HEAL);
+    }
     match stated {
         Some(s) if s >= 1e-2 => s.min(MAX_HEAL),
         _ => MAX_HEAL,
@@ -1844,12 +1849,13 @@ fn pcurve_face_cap(
     pc: &PCurve,
     stated: Option<f64>,
     preserve: bool,
+    ours: bool,
 ) -> Option<f64> {
     if !preserve {
         return stated;
     }
     let surf_g = curve_gap(edge_curve, r, surface);
-    let cap = preserve_tolerance_cap(stated);
+    let cap = preserve_tolerance_cap(stated, ours);
     if matches!(surface, Surface::Nurbs(_)) {
         let from_3d = (1.5 * surf_g + 1e-4).min(cap);
         Some(stated.map_or(from_3d, |s| s.min(cap).max(from_3d)))
@@ -1892,7 +1898,15 @@ fn pcurve_gaps(
             if variants.is_empty() {
                 continue;
             }
-            let f_cap = pcurve_face_cap(&edge.curve, r, &face.surface, pc, stated, preserve);
+            let f_cap = pcurve_face_cap(
+                &edge.curve,
+                r,
+                &face.surface,
+                pc,
+                stated,
+                preserve,
+                raw.ours,
+            );
             cap_min = match (cap_min, f_cap) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (None, x) => x,
@@ -2242,11 +2256,9 @@ fn sub_edge_gap(
                 if raw.surface_ids.get(&face.id) != Some(id) {
                     continue;
                 }
-                let Some(s) =
-                    pcurve_face_cap(&edge.curve, sub, &face.surface, pc, stated, preserve)
-                else {
+                if !preserve && stated.is_none() {
                     continue;
-                };
+                }
                 let variants = super::topology::step_pcurve_variants_for(
                     &face.surface,
                     pc,
@@ -2283,7 +2295,13 @@ fn sub_edge_gap(
                         break;
                     }
                 }
-                if g <= s {
+                if preserve {
+                    if g.is_finite() {
+                        kept_pg = kept_pg.max(g);
+                    }
+                } else if let Some(s) = stated
+                    && g <= s
+                {
                     kept_pg = kept_pg.max(g);
                 }
             }
@@ -2301,7 +2319,7 @@ fn sub_edge_gap(
 fn try_split_for_vertex(
     raw: &mut Raw,
     v: usize,
-    pcurve_cap: Option<f64>,
+    stated: Option<f64>,
     preserve: bool,
     ranges: &mut Vec<(f64, f64)>,
     edges: &mut Vec<f64>,
@@ -2395,7 +2413,7 @@ fn try_split_for_vertex(
                 &faces,
                 r,
                 sub_first,
-                pcurve_cap,
+                stated,
                 preserve,
                 is_replaced,
                 &dropped_for_e,
@@ -2406,7 +2424,7 @@ fn try_split_for_vertex(
                 &faces,
                 r,
                 sub_second,
-                pcurve_cap,
+                stated,
                 preserve,
                 is_replaced,
                 &dropped_for_e,
@@ -3826,7 +3844,7 @@ pub(super) fn tolerate_with(
             GAP_MARGIN * gap
         }
     };
-    let preserve_cap = preserve_tolerance_cap(stated);
+    let preserve_cap = preserve_tolerance_cap(stated, raw.ours);
     let mut force_midway_ids: BTreeSet<u64> = BTreeSet::new();
     'round: for round in 0..MAX_ROUNDS {
         let pass_file = raw.clone();

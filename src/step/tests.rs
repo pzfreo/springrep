@@ -11000,3 +11000,363 @@ fn preserve_read_refits_single_out_of_spec_edge_above_coarse_stated_uncertainty(
         "widest local tolerance should stay within 1.5 * 0.01 mm, got {widest}"
     );
 }
+
+#[test]
+fn preserve_read_split_edge_near_short_corner_keeps_nurbs_pcurves_on_both_halves() {
+    use super::part21::Param;
+    use crate::geom::NurbsSurface;
+    use crate::sew::{Piece, Span, sew};
+    use crate::topo::PCurve;
+
+    // Build a stepped block with a bilinear `Surface::Nurbs` top face at `z = 10` (`[0, 20] x [0, 20]`)
+    // and a `0.06 mm` short step edge `(0, 0, 10) -> (0, 0.06, 10)` meeting a `20 mm` front-top edge
+    // `(0, 0.06, 10) -> (20, 0.06, 10)`:
+    //  - Near `(0, 0.06, 10)`, the 3-D curve sits on `z = 10` (`surf_g(sub_near) ~ 0`), while bowing
+    //    to `+0.022 mm` in its second half (`1.5 * 0.022 = 0.033 > 0.25 * 0.06 = 0.015`), triggering
+    //    `try_split_for_vertex` without refitting!
+    //  - The `Surface::Nurbs` 2-D trimming `PCURVE` carries a uniform `0.004 mm` tangential UV offset
+    //    (`v = 0.0032` instead of `0.0030` on a `20 mm` span): `1.5 * 0.004 = 0.006 <= 0.015`, so
+    //    `sub_edge_gap` must include `0.004 mm` in `kept_pg` on `sub_near` (even though
+    //    `1.5 * surf_g(sub_near) + 1e-4 = 1e-4 < 0.004`) and keep `PCurve::Spline` on BOTH halves!
+    let top_surf = NurbsSurface::new(
+        (1, 1),
+        (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]),
+        (2, 2),
+        vec![
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 20.0, 10.0),
+            Vec3::new(20.0, 0.0, 10.0),
+            Vec3::new(20.0, 20.0, 10.0),
+        ],
+        None,
+    )
+    .unwrap();
+    let quad = |a, b, c, d, name| {
+        Piece::planar(
+            vec![vec![
+                Span::line(a, b).unwrap(),
+                Span::line(b, c).unwrap(),
+                Span::line(c, d).unwrap(),
+                Span::line(d, a).unwrap(),
+            ]],
+            name,
+        )
+        .unwrap()
+    };
+    let box_brep = sew(
+        &[
+            Piece::whole(top_surf, "top").unwrap(),
+            quad(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(20.0, 0.0, 0.0),
+                Vec3::new(20.0, 0.0, 10.0),
+                Vec3::new(0.0, 0.0, 10.0),
+                "front",
+            ),
+            quad(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 20.0, 0.0),
+                Vec3::new(20.0, 20.0, 0.0),
+                Vec3::new(20.0, 0.0, 0.0),
+                "bot",
+            ),
+            quad(
+                Vec3::new(20.0, 0.0, 0.0),
+                Vec3::new(20.0, 20.0, 0.0),
+                Vec3::new(20.0, 20.0, 10.0),
+                Vec3::new(20.0, 0.0, 10.0),
+                "right",
+            ),
+            quad(
+                Vec3::new(20.0, 20.0, 0.0),
+                Vec3::new(0.0, 20.0, 0.0),
+                Vec3::new(0.0, 20.0, 10.0),
+                Vec3::new(20.0, 20.0, 10.0),
+                "back",
+            ),
+            quad(
+                Vec3::new(0.0, 20.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(0.0, 20.0, 10.0),
+                "left",
+            ),
+        ],
+        1e-6,
+        "b",
+    )
+    .unwrap();
+    let step_cut = crate::primitive::block(
+        &Frame::new(Vec3::new(-1.0, 0.06, 5.0), Vec3::Z, Vec3::X).unwrap(),
+        Vec3::new(22.0, 22.0, 6.0),
+        "c",
+    )
+    .unwrap();
+    let stepped = crate::boolean::difference(&box_brep, &step_cut).unwrap();
+    let mut mutated = write(&stepped, "stepped")
+        .unwrap()
+        .replace("'springrep'", "'external-exporter'");
+    let parsed = super::part21::parse(mutated.as_bytes()).unwrap();
+    let top_sid = step_ids(&parsed, "B_SPLINE_SURFACE_WITH_KNOTS")[0];
+    let ctx_2d = step_ids(&parsed, "DEFINITIONAL_REPRESENTATION")
+        .into_iter()
+        .find_map(|id| match parsed.get(id)?.parts[0].1.get(2)? {
+            Param::Ref(c) => Some(*c),
+            _ => None,
+        })
+        .unwrap();
+    let pt_coords = |vid: u64| -> Vec3 {
+        let vp = parsed.get(vid).unwrap();
+        let Param::Ref(cp_id) = vp.parts[0].1[1] else {
+            panic!();
+        };
+        let cp = parsed.get(cp_id).unwrap();
+        let Param::List(cs) = &cp.parts[0].1[1] else {
+            panic!();
+        };
+        Vec3::new(
+            cs[0].as_f64().unwrap(),
+            cs[1].as_f64().unwrap(),
+            cs[2].as_f64().unwrap(),
+        )
+    };
+    let a = Vec3::new(0.0, 0.06, 10.0);
+    let z = Vec3::new(20.0, 0.06, 10.0);
+    let (sc_id, rev) = step_ids(&parsed, "EDGE_CURVE")
+        .into_iter()
+        .find_map(|ec_id| {
+            let ec = parsed.get(ec_id).unwrap();
+            let (Param::Ref(v1), Param::Ref(v2), Param::Ref(gid)) =
+                (&ec.parts[0].1[1], &ec.parts[0].1[2], &ec.parts[0].1[3])
+            else {
+                return None;
+            };
+            let (p1, p2) = (pt_coords(*v1), pt_coords(*v2));
+            ((p1.dist(a) < 1e-6 && p2.dist(z) < 1e-6) || (p1.dist(z) < 1e-6 && p2.dist(a) < 1e-6))
+                .then_some((*gid, p1.dist(z) < 1e-6))
+        })
+        .expect("20 mm step lip edge");
+
+    // Read the existing 2-D LINE pcurve of `sc_id` on `top_sid` (`write` trims `top_sid` to the
+    // `[0, 20] x [0, 0.06]` face) so our nudged quadratic `PCURVE` shifts by ~0.0036 mm in Y!
+    let sc_ent = parsed.get(sc_id).unwrap();
+    let Param::List(sc_pcs) = &sc_ent.parts[0].1[2] else {
+        panic!();
+    };
+    let ((orig_u0, orig_v0), (end_u, end_v)) = sc_pcs
+        .iter()
+        .find_map(|p| {
+            let Param::Ref(pc_id) = p else { return None };
+            let pc_e = parsed.get(*pc_id)?;
+            if pc_e.parts[0].1.get(1) != Some(&Param::Ref(top_sid)) {
+                return None;
+            }
+            let Param::Ref(dr_id) = pc_e.parts[0].1[2] else {
+                return None;
+            };
+            let Param::List(items) = &parsed.get(dr_id)?.parts[0].1[1] else {
+                return None;
+            };
+            let Param::Ref(c2d_id) = items[0] else {
+                return None;
+            };
+            let c2d_e = parsed.get(c2d_id)?;
+            if c2d_e.parts[0].0 == "LINE" {
+                let (Param::Ref(pt_id), Param::Ref(vec_id)) =
+                    (&c2d_e.parts[0].1[1], &c2d_e.parts[0].1[2])
+                else {
+                    return None;
+                };
+                let Param::List(uv) = &parsed.get(*pt_id)?.parts[0].1[1] else {
+                    return None;
+                };
+                let vec_e = parsed.get(*vec_id)?;
+                let Param::Ref(dir_id) = vec_e.parts[0].1[1] else {
+                    return None;
+                };
+                let mag = vec_e.parts[0].1[2].as_f64()?;
+                let Param::List(dxy) = &parsed.get(dir_id)?.parts[0].1[1] else {
+                    return None;
+                };
+                let (u0, v0) = (uv[0].as_f64()?, uv[1].as_f64()?);
+                let (du, dv) = (dxy[0].as_f64()?, dxy[1].as_f64()?);
+                Some(((u0, v0), (u0 + 20.0 * mag * du, v0 + 20.0 * mag * dv)))
+            } else {
+                let Param::List(poles) = c2d_e.parts[0].1.get(2)? else {
+                    return None;
+                };
+                let (Param::Ref(first_p), Param::Ref(last_p)) = (poles.first()?, poles.last()?)
+                else {
+                    return None;
+                };
+                let Param::List(uv0) = &parsed.get(*first_p)?.parts[0].1[1] else {
+                    return None;
+                };
+                let Param::List(uv1) = &parsed.get(*last_p)?.parts[0].1[1] else {
+                    return None;
+                };
+                Some((
+                    (uv0[0].as_f64()?, uv0[1].as_f64()?),
+                    (uv1[0].as_f64()?, uv1[1].as_f64()?),
+                ))
+            }
+        })
+        .expect("original top_sid pcurve");
+    // Find `top_sid`'s `(u, v)` knot midpoints so shifting the constant transverse parameter 12%
+    // toward the patch centre always moves `0.12 * (0.06 / 2) = 0.0036 mm` in 3-D regardless of
+    // knot scaling or `(u, v)` orientation!
+    let top_ent = parsed.get(top_sid).unwrap();
+    let knot_part = top_ent
+        .parts
+        .iter()
+        .find(|(k, _)| k.contains("B_SPLINE_SURFACE_WITH_KNOTS"))
+        .unwrap();
+    let klists: Vec<Vec<f64>> = knot_part
+        .1
+        .iter()
+        .filter_map(|p| match p {
+            Param::List(xs) if xs.iter().all(|x| x.as_f64().is_some()) => {
+                Some(xs.iter().filter_map(Param::as_f64).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    let (uk, vk) = (&klists[klists.len() - 2], &klists[klists.len() - 1]);
+    let (u_mid, v_mid) = (
+        0.5 * (uk[0] + uk[uk.len() - 1]),
+        0.5 * (vk[0] + vk[vk.len() - 1]),
+    );
+    let u_varies = (end_u - orig_u0).abs() >= (end_v - orig_v0).abs();
+    let shift_uv = |(u, v): (f64, f64), frac: f64| -> (f64, f64) {
+        if u_varies {
+            (u, v + frac * (v_mid - v))
+        } else {
+            (u + frac * (u_mid - u), v)
+        }
+    };
+    let u0_p = shift_uv((orig_u0, orig_v0), 0.12);
+    let u2_p = shift_uv((end_u, end_v), 0.12);
+    let u1_p = shift_uv((0.5 * (orig_u0 + end_u), 0.5 * (orig_v0 + end_v)), 0.15);
+
+    let max_id = parsed.ids.iter().copied().max().unwrap();
+    // Quartic B-spline with uniform Greville X-poles `[0, 5, 10, 15, 20]` (so `X(t) = 20 * t`
+    // identically) and symmetric Z-poles `[10, 10, 10.048, 10, 10]`: flat near both `x = 0` and
+    // `x = 20` (`surf_g(sub_near) < 0.001 mm`), peaking at `0.018 mm` at `t = 0.5`.
+    let pts3 = if rev {
+        [
+            "20.,0.06,10.",
+            "15.,0.06,10.",
+            "10.,0.06,10.048",
+            "5.,0.06,10.",
+            "0.,0.06,10.",
+        ]
+    } else {
+        [
+            "0.,0.06,10.",
+            "5.,0.06,10.",
+            "10.,0.06,10.048",
+            "15.,0.06,10.",
+            "20.,0.06,10.",
+        ]
+    };
+    let (c0, c1, c2, c3, c4, bs3, t0, t1, t2, bs2, dr2, pc2) = (
+        max_id + 1,
+        max_id + 2,
+        max_id + 3,
+        max_id + 4,
+        max_id + 5,
+        max_id + 6,
+        max_id + 7,
+        max_id + 8,
+        max_id + 9,
+        max_id + 10,
+        max_id + 11,
+        max_id + 12,
+    );
+    let extra = format!(
+        "#{c0}=CARTESIAN_POINT('',({}));\n\
+         #{c1}=CARTESIAN_POINT('',({}));\n\
+         #{c2}=CARTESIAN_POINT('',({}));\n\
+         #{c3}=CARTESIAN_POINT('',({}));\n\
+         #{c4}=CARTESIAN_POINT('',({}));\n\
+         #{bs3}=B_SPLINE_CURVE_WITH_KNOTS('',4,(#{c0},#{c1},#{c2},#{c3},#{c4}),.UNSPECIFIED.,.F.,.F.,(5,5),(0.,1.),.UNSPECIFIED.);\n\
+         #{t0}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{t1}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{t2}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{bs2}=B_SPLINE_CURVE_WITH_KNOTS('',2,(#{t0},#{t1},#{t2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);\n\
+         #{dr2}=DEFINITIONAL_REPRESENTATION('',(#{bs2}),#{ctx_2d});\n\
+         #{pc2}=PCURVE('',#{top_sid},#{dr2});\n\
+         ENDSEC;",
+        pts3[0], pts3[1], pts3[2], pts3[3], pts3[4], u0_p.0, u0_p.1, u1_p.0, u1_p.1, u2_p.0, u2_p.1,
+    );
+    for line in mutated.clone().lines() {
+        if line.starts_with(&format!("#{sc_id}=SURFACE_CURVE(")) {
+            mutated = mutated.replace(
+                line,
+                &format!("#{sc_id}=SURFACE_CURVE('',#{bs3},(#{pc2}),.CURVE_3D.);"),
+            );
+            break;
+        }
+    }
+    let end_pos = mutated.rfind("ENDSEC;").unwrap();
+    mutated.replace_range(end_pos..end_pos + "ENDSEC;".len(), &extra);
+
+    let imp = read_with(
+        mutated.as_bytes(),
+        "stepped",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert!(
+        imp.refitted_edges.is_empty(),
+        "split should avoid refit: {:?}",
+        imp.refitted_edges
+    );
+    // Find the three split pieces of `#bs3` (quartic 5-pole curve) and verify ALL coedges on the
+    // `Surface::Nurbs` top face retained `PCurve::Spline` instead of dropping to `Projected`!
+    let split_edges: Vec<_> = imp
+        .brep
+        .edge_ids()
+        .filter(|&eid| match imp.brep.edge(eid).curve.as_ref() {
+            Some(Curve::BSpline(s)) => s.degree() == 4 && s.control_points().len() == 5,
+            Some(Curve::Nurbs(n)) => n.degree() == 4 && n.control_points().len() == 5,
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        split_edges.len(),
+        3,
+        "expected 3 split pieces across both 0.06 mm ends, got {split_edges:?}"
+    );
+    for eid in split_edges {
+        let has_nurbs_spline_pc = imp.brep.edge_uses(eid).iter().any(|&cid| {
+            let fid = imp.brep.coedge_face(cid);
+            matches!(imp.brep.face(fid).surface, Surface::Nurbs(_))
+                && matches!(imp.brep.coedge(cid).pcurve, PCurve::Spline { .. })
+        });
+        assert!(
+            has_nurbs_spline_pc,
+            "split piece {eid:?} lost its Surface::Nurbs PCurve::Spline!"
+        );
+    }
+
+    // Also verify `ours == true` (`'springrep'`) files declaring a wide uncertainty (`0.12 mm > MAX_HEAL`)
+    // keep `0.06 mm` edges under `preserve(true)` without refitting!
+    let wide_ours = mutated
+        .replace("'external-exporter'", "'springrep'")
+        .replace("LENGTH_MEASURE(1.E-7)", "LENGTH_MEASURE(0.12)")
+        .replace("LENGTH_MEASURE(1e-7)", "LENGTH_MEASURE(0.12)")
+        .replace("10.,0.06,10.048", "10.,0.06,10.16");
+    let imp_ours = read_with(
+        wide_ours.as_bytes(),
+        "ours_wide",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(
+        imp_ours.refitted_edges.is_empty(),
+        "springrep's own wide-tolerance export should round-trip without refit: {:?}",
+        imp_ours.refitted_edges
+    );
+}

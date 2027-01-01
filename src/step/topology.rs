@@ -97,6 +97,8 @@ pub(super) struct Raw {
     pub surface_ids: HashMap<u64, u64>,
     /// Length and angle unit factors of the STEP representation context.
     pub units: Units,
+    /// Whether this kernel wrote the file (`originating_system == "springrep"`).
+    pub ours: bool,
 }
 
 /// The parameter of the point of `c` nearest `p`; a periodic curve's within its first period.
@@ -2356,8 +2358,8 @@ pub(super) fn remap_pcurve_domain(
 
 /// Converts a STEP 2-D `PCurve` from the file's surface parameter units into kernel `(u, v)`
 /// parameters. On non-`Nurbs` surfaces, `PCurve::Rational` is lifted by default so analytic
-/// line/conic pcurve handling stays unchanged, while `preserve` lifts spline and affine trimming
-/// pcurves on analytic, swept, and revolved surfaces too.
+/// line/conic pcurve handling stays unchanged, while `preserve` also lifts affine trimming
+/// pcurves on analytic, swept, and revolved surfaces.
 pub(super) fn step_pcurve_variants(s: &Surface, pc: &PCurve, units: Units) -> Vec<PCurve> {
     step_pcurve_variants_for(s, pc, units, false)
 }
@@ -3812,6 +3814,7 @@ fn built(
     let mut file = own_nappes(join_contacts(raw))?;
     let turned = agree_senses(&mut file)?;
     file.stated = uncertainty.filter(|&u| u > tol::LINEAR);
+    file.ours = ours;
     let names_of = |r: &Raw| r.faces.iter().map(|f| (f.id, f.name.clone())).collect();
     let names = || names_of(&file);
     let remap_turned = |origin: &[usize]| -> Vec<(usize, usize)> {
