@@ -2413,10 +2413,7 @@ pub(super) fn step_pcurve_variants_for(
         return vec![pc.clone()];
     }
     let keep = if preserve {
-        matches!(
-            pc,
-            PCurve::Rational { .. } | PCurve::Spline { .. } | PCurve::Affine { .. }
-        )
+        matches!(pc, PCurve::Rational { .. } | PCurve::Affine { .. })
     } else {
         matches!(pc, PCurve::Rational { .. })
     };
@@ -3874,14 +3871,6 @@ fn built(
                 refitted,
             ))
         };
-        let verbatim_err = match try_preserve(false, "gap exceeded quarter of adjacent short edge")
-        {
-            Ok(ok) => return Ok(ok),
-            Err(e) => {
-                ctx.poll()?;
-                e
-            }
-        };
         let repaired_err = match try_preserve(
             true,
             "repaired local boundary defect or short-edge tolerance conflict",
@@ -3895,7 +3884,7 @@ fn built(
         let mut raw_exact = file.clone();
         let exact_err = match heal::heal_remembering(ctx, &mut raw_exact, &mut memo).and_then(
             |(ranges, healed)| {
-                assemble(ctx, &raw_exact, &ranges, None, true).map(|b| (b, ranges, healed))
+                assemble(ctx, &raw_exact, &ranges, None, false).map(|b| (b, ranges, healed))
             },
         ) {
             Ok((b, ranges, healed)) => {
@@ -3963,7 +3952,7 @@ fn built(
                     }
                 }
                 return Err(Error::InvalidInput(format!(
-                    "{exact_err}; kept verbatim: {verbatim_err}; kept with local repair: {repaired_err}; healed loosely: {loose_err}"
+                    "{exact_err}; kept with local repair: {repaired_err}; healed loosely: {loose_err}"
                 )));
             }
         }

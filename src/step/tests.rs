@@ -10742,3 +10742,261 @@ fn preserve_read_separates_non_adjacent_close_vertex_tolerances() {
         imp.refitted_edges
     );
 }
+
+#[test]
+fn preserve_read_drops_inaccurate_analytic_pcurve_without_inflating_uncertainty() {
+    use super::part21::Param;
+    // Build a block with an R4 through-bore, export as an external file with a nominal 2.E-4
+    // header uncertainty, and:
+    //  1) shift one CYLINDRICAL_SURFACE 2D LINE PCURVE origin by +0.012 rad (~0.048 mm tangential
+    //     offset at R = 4 mm while the 3D CIRCLE is exact), and
+    //  2) replace the other CYLINDRICAL_SURFACE circle PCURVE with a bowed 2D B_SPLINE_CURVE.
+    // Under `preserve(true)`, both 3D circles must remain untouched (`refitted_edges.is_empty()`),
+    // neither analytic-surface PCURVE may inflate edge/vertex tolerances (`tolerant()` stays empty),
+    // and re-exported STEP uncertainty must remain at the kernel tolerance (`1e-7`).
+    let base = crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+    let bore = crate::primitive::cylinder(
+        &Frame::new(Vec3::new(10.0, 10.0, -1.0), Vec3::Z, Vec3::X).unwrap(),
+        4.0,
+        12.0,
+        "h",
+    )
+    .unwrap();
+    let drilled = crate::boolean::difference(&base, &bore).unwrap();
+    let mut mutated = write(&drilled, "drilled")
+        .unwrap()
+        .replace("'springrep'", "'external-exporter'")
+        .replace("LENGTH_MEASURE(1.E-7)", "LENGTH_MEASURE(2.E-4)")
+        .replace("LENGTH_MEASURE(1e-7)", "LENGTH_MEASURE(2.E-4)");
+    let parsed = super::part21::parse(mutated.as_bytes()).unwrap();
+    let cyl_sid = step_ids(&parsed, "CYLINDRICAL_SURFACE")[0];
+    let mut cyl_pcurves = Vec::new();
+    for pc_id in step_ids(&parsed, "PCURVE") {
+        let e = parsed.get(pc_id).unwrap();
+        if e.parts[0].1.get(1) == Some(&Param::Ref(cyl_sid))
+            && let Some(Param::Ref(dr_id)) = e.parts[0].1.get(2)
+        {
+            let dr = parsed.get(*dr_id).unwrap();
+            if let Some(Param::List(items)) = dr.parts[0].1.get(1)
+                && let Some(Param::Ref(c2d_id)) = items.first()
+                && let Some(Param::Ref(ctx_id)) = dr.parts[0].1.get(2)
+            {
+                let c2d = parsed.get(*c2d_id).unwrap();
+                if c2d.parts[0].0 == "LINE"
+                    && let Some(Param::Ref(pt_id)) = c2d.parts[0].1.get(1)
+                {
+                    cyl_pcurves.push((pc_id, *dr_id, *c2d_id, *pt_id, *ctx_id));
+                }
+            }
+        }
+    }
+    assert!(
+        cyl_pcurves.len() >= 2,
+        "expected >= 2 cylindrical pcurves, got {cyl_pcurves:?}"
+    );
+    let max_id = parsed.ids.iter().copied().max().unwrap();
+
+    // Perturb pcurve 0's 2D LINE origin by +0.012 rad in u (~0.048 mm on R = 4 mm).
+    let (_, _, ln0_id, pt0_id, _) = cyl_pcurves[0];
+    let pt0 = parsed.get(pt0_id).unwrap();
+    let Param::List(uv0) = &pt0.parts[0].1[1] else {
+        panic!();
+    };
+    let (u0, v0) = (uv0[0].as_f64().unwrap(), uv0[1].as_f64().unwrap());
+    let new_pt0 = max_id + 1;
+    mutated = mutated.replace(
+        &format!("#{ln0_id}=LINE('',#{pt0_id},"),
+        &format!("#{ln0_id}=LINE('',#{new_pt0},"),
+    );
+
+    // Replace pcurve 1's 2D LINE with a bowed quadratic 2D B_SPLINE_CURVE_WITH_KNOTS.
+    let (_, dr1_id, ln1_id, pt1_id, _) = cyl_pcurves[1];
+    let pt1 = parsed.get(pt1_id).unwrap();
+    let Param::List(uv1) = &pt1.parts[0].1[1] else {
+        panic!();
+    };
+    let (u1, v1) = (uv1[0].as_f64().unwrap(), uv1[1].as_f64().unwrap());
+    let (q0, q1, q2, bs2d) = (max_id + 2, max_id + 3, max_id + 4, max_id + 5);
+    mutated = mutated.replace(
+        &format!("#{dr1_id}=DEFINITIONAL_REPRESENTATION('',(#{ln1_id}),"),
+        &format!("#{dr1_id}=DEFINITIONAL_REPRESENTATION('',(#{bs2d}),"),
+    );
+
+    let extra = format!(
+        "#{new_pt0}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{q0}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{q1}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{q2}=CARTESIAN_POINT('',({:.8},{:.8}));\n\
+         #{bs2d}=B_SPLINE_CURVE_WITH_KNOTS('',2,(#{q0},#{q1},#{q2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,6.283185307179586),.UNSPECIFIED.);\n\
+         ENDSEC;",
+        u0 + 0.012,
+        v0,
+        u1,
+        v1,
+        u1 + std::f64::consts::PI,
+        v1 + 0.040,
+        u1 + std::f64::consts::TAU,
+        v1,
+    );
+    let end_pos = mutated.rfind("ENDSEC;").unwrap();
+    mutated.replace_range(end_pos..end_pos + "ENDSEC;".len(), &extra);
+
+    let imp = read_with(
+        mutated.as_bytes(),
+        "drilled",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert!(
+        imp.refitted_edges.is_empty(),
+        "exact 3D curves must not be refitted: {:?}",
+        imp.refitted_edges
+    );
+    let (tol_v, tol_e) = imp.brep.tolerant();
+    assert!(
+        tol_v.is_empty() && tol_e.is_empty(),
+        "sloppy or polynomial analytic-surface pcurves must not inflate tolerances: v={tol_v:?} e={tol_e:?}"
+    );
+}
+
+#[test]
+fn preserve_read_refits_single_out_of_spec_edge_above_coarse_stated_uncertainty() {
+    use super::part21::Param;
+    // Build a 20 x 20 x 10 block declaring an explicit coarse `0.01 mm` uncertainty (`1.E-2`),
+    // bow one top edge `(0, 0, 10) <-> (20, 0, 10)` by `0.005 mm` (within the declared `0.01 mm`
+    // uncertainty), and bow the opposite top edge `(0, 20, 10) <-> (20, 20, 10)` by `0.036 mm`
+    // (`3.6x` past the declared `0.01 mm` uncertainty).
+    // `preserve(true)` must preserve the in-spec `0.005 mm` edge verbatim while refitting and
+    // reporting ONLY the out-of-spec `0.036 mm` outlier edge so global STEP uncertainty stays
+    // bounded by `1.5 * 0.01 = 0.015 mm`.
+    let blk = crate::primitive::block(&Frame::WORLD, Vec3::new(20.0, 20.0, 10.0), "b").unwrap();
+    let mut mutated = write(&blk, "blk")
+        .unwrap()
+        .replace("'springrep'", "'external-exporter'")
+        .replace("LENGTH_MEASURE(1.E-7)", "LENGTH_MEASURE(1.E-2)")
+        .replace("LENGTH_MEASURE(1e-7)", "LENGTH_MEASURE(1.E-2)");
+    let parsed = super::part21::parse(mutated.as_bytes()).unwrap();
+    let pt_coords = |vid: u64| -> Vec3 {
+        let vp = parsed.get(vid).unwrap();
+        let Param::Ref(cp_id) = vp.parts[0].1[1] else {
+            panic!();
+        };
+        let cp = parsed.get(cp_id).unwrap();
+        let Param::List(cs) = &cp.parts[0].1[1] else {
+            panic!();
+        };
+        Vec3::new(
+            cs[0].as_f64().unwrap(),
+            cs[1].as_f64().unwrap(),
+            cs[2].as_f64().unwrap(),
+        )
+    };
+    let find_edge = |a: Vec3, z: Vec3| -> (u64, u64, bool) {
+        step_ids(&parsed, "EDGE_CURVE")
+            .into_iter()
+            .find_map(|ec_id| {
+                let ec = parsed.get(ec_id).unwrap();
+                let (Param::Ref(v1), Param::Ref(v2), Param::Ref(geom_id)) =
+                    (&ec.parts[0].1[1], &ec.parts[0].1[2], &ec.parts[0].1[3])
+                else {
+                    return None;
+                };
+                let (p1, p2) = (pt_coords(*v1), pt_coords(*v2));
+                if (p1.dist(a) < 1e-6 && p2.dist(z) < 1e-6)
+                    || (p1.dist(z) < 1e-6 && p2.dist(a) < 1e-6)
+                {
+                    let geom = parsed.get(*geom_id).unwrap();
+                    let cid = if geom.parts[0].0 == "SURFACE_CURVE" {
+                        let Param::Ref(c) = geom.parts[0].1[1] else {
+                            panic!();
+                        };
+                        c
+                    } else {
+                        *geom_id
+                    };
+                    Some((ec_id, cid, p1.dist(z) < 1e-6))
+                } else {
+                    None
+                }
+            })
+            .expect("target top edge")
+    };
+
+    let (_in_spec_ec, in_spec_c3d, rev_in) =
+        find_edge(Vec3::new(0.0, 0.0, 10.0), Vec3::new(20.0, 0.0, 10.0));
+    let (outlier_ec, outlier_c3d, rev_out) =
+        find_edge(Vec3::new(0.0, 20.0, 10.0), Vec3::new(20.0, 20.0, 10.0));
+
+    let mut next_id = parsed.ids.iter().copied().max().unwrap() + 1;
+    let mut extra = String::new();
+    // Bow midpoint of quadratic Bezier by `2 * sag` so peak sag at `t = 0.5` is `sag`.
+    for (c3d_id, rev, y_base, z_ctrl) in [
+        (in_spec_c3d, rev_in, 0.0_f64, 10.010_f64), // peak sag = 0.005 mm (<= 0.01 mm)
+        (outlier_c3d, rev_out, 20.0_f64, 10.072_f64), // peak sag = 0.036 mm (> 0.01 mm)
+    ] {
+        let (ps, pe) = if rev {
+            (format!("20.,{y_base},10."), format!("0.,{y_base},10."))
+        } else {
+            (format!("0.,{y_base},10."), format!("20.,{y_base},10."))
+        };
+        let (p0, p1, p2, bs) = (next_id, next_id + 1, next_id + 2, next_id + 3);
+        next_id += 4;
+        mutated = mutated.replace(&format!(",#{c3d_id},"), &format!(",#{bs},"));
+        extra += &format!(
+            "#{p0}=CARTESIAN_POINT('',({ps}));\n\
+             #{p1}=CARTESIAN_POINT('',(10.,{y_base},{z_ctrl}));\n\
+             #{p2}=CARTESIAN_POINT('',({pe}));\n\
+             #{bs}=B_SPLINE_CURVE_WITH_KNOTS('',2,(#{p0},#{p1},#{p2}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);\n"
+        );
+    }
+    extra += "ENDSEC;";
+    let end_pos = mutated.rfind("ENDSEC;").unwrap();
+    mutated.replace_range(end_pos..end_pos + "ENDSEC;".len(), &extra);
+
+    let imp = read_with(
+        mutated.as_bytes(),
+        "blk",
+        &ReadOptions::default().preserve(true),
+    )
+    .unwrap();
+    assert!(imp.rejected.is_empty(), "{:?}", imp.rejected);
+    assert_eq!(check::check(&imp.brep), []);
+    assert_eq!(
+        imp.refitted_edges.len(),
+        1,
+        "only the 0.036 mm outlier edge should be refitted: {:?}",
+        imp.refitted_edges
+    );
+    assert_eq!(imp.refitted_edges[0].edge_step_id, outlier_ec);
+    assert!(
+        (imp.refitted_edges[0].moved - 0.036).abs() < 2e-3,
+        "expected ~0.036 mm refit movement, got {:?}",
+        imp.refitted_edges[0]
+    );
+    // In-spec 0.005 mm quadratic B-spline must still be preserved verbatim!
+    assert!(
+        imp.brep
+            .edge_ids()
+            .any(|eid| match imp.brep.edge(eid).curve.as_ref() {
+                Some(Curve::Nurbs(n)) =>
+                    n.control_points().len() == 3
+                        && (n.control_points()[1].z - 10.010).abs() < 1e-12,
+                Some(Curve::BSpline(s)) =>
+                    s.control_points().len() == 3
+                        && (s.control_points()[1].z - 10.010).abs() < 1e-12,
+                _ => false,
+            }),
+        "in-spec 0.005 mm edge must remain preserved verbatim"
+    );
+    let (tol_v, tol_e) = imp.brep.tolerant();
+    let widest = tol_v
+        .iter()
+        .map(|x| x.1)
+        .chain(tol_e.iter().map(|x| x.1))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        widest <= 0.015 + 1e-6,
+        "widest local tolerance should stay within 1.5 * 0.01 mm, got {widest}"
+    );
+}

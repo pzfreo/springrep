@@ -1825,12 +1825,48 @@ fn file_distance(
 /// to the file's own accuracy, and the edge's tolerance taken from it lets the read keep it. On
 /// non-`Nurbs` surfaces, `PCurve::Rational` variants are checked through `step_pcurve_variants` so
 /// sub-uncertainty rational pcurves on analytic/swept/revolved faces keep their edge tolerance.
+/// Upper bound on 3-D edge-to-surface gaps kept without refitting under `preserve`: when the file
+/// explicitly declares a coarse uncertainty (`>= 1e-2 mm`, such as `0.01` or `0.02 mm`), honour
+/// that bound (capped at [`MAX_HEAL`]) so a single out-of-spec outlier edge does not inflate the
+/// whole solid's exported global uncertainty; when the header is unstated or writes a nominal fine
+/// default (`< 1e-2 mm`, such as `1e-7` or `2e-4`), allow up to [`MAX_HEAL`].
+fn preserve_tolerance_cap(stated: Option<f64>) -> f64 {
+    match stated {
+        Some(s) if s >= 1e-2 => s.min(MAX_HEAL),
+        _ => MAX_HEAL,
+    }
+}
+
+fn pcurve_face_cap(
+    edge_curve: &Curve,
+    r: (f64, f64),
+    surface: &Surface,
+    pc: &PCurve,
+    stated: Option<f64>,
+    preserve: bool,
+) -> Option<f64> {
+    if !preserve {
+        return stated;
+    }
+    let surf_g = curve_gap(edge_curve, r, surface);
+    let cap = preserve_tolerance_cap(stated);
+    if matches!(surface, Surface::Nurbs(_)) {
+        let from_3d = (1.5 * surf_g + 1e-4).min(cap);
+        Some(stated.map_or(from_3d, |s| s.min(cap).max(from_3d)))
+    } else if matches!(pc, PCurve::Rational { .. }) {
+        let from_3d = (surf_g + 1e-5).min(cap);
+        Some(stated.map_or(from_3d, |s| s.min(cap).max(from_3d)))
+    } else {
+        Some((surf_g + 1e-5).min(cap))
+    }
+}
+
 fn pcurve_gaps(
     raw: &Raw,
     e: usize,
     faces: &[usize],
     r: (f64, f64),
-    pcurve_cap: Option<f64>,
+    stated: Option<f64>,
     preserve: bool,
     too_wide: impl Fn(f64) -> bool,
 ) -> (f64, Vec<usize>, Vec<(usize, f64)>) {
@@ -1845,6 +1881,7 @@ fn pcurve_gaps(
     let mut gaps = Vec::new();
     for (idx, (id, pc)) in given.iter().enumerate() {
         let mut pc_max: Option<f64> = None;
+        let mut cap_min: Option<f64> = None;
         for &f in faces {
             let face = &raw.faces[f];
             if raw.surface_ids.get(&face.id) != Some(id) {
@@ -1855,6 +1892,12 @@ fn pcurve_gaps(
             if variants.is_empty() {
                 continue;
             }
+            let f_cap = pcurve_face_cap(&edge.curve, r, &face.surface, pc, stated, preserve);
+            cap_min = match (cap_min, f_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (None, x) => x,
+                (x, None) => x,
+            };
             let measure_gap = |cand: &PCurve| {
                 ts.iter()
                     .map(|&t| {
@@ -1886,7 +1929,7 @@ fn pcurve_gaps(
         }
         if let Some(gap) = pc_max {
             gaps.push((idx, gap));
-            if let Some(s) = pcurve_cap
+            if let Some(s) = cap_min
                 && gap <= s
             {
                 if too_wide(gap) {
@@ -1894,6 +1937,8 @@ fn pcurve_gaps(
                 } else {
                     worst = worst.max(gap);
                 }
+            } else if preserve {
+                dropped.push(idx);
             }
         }
     }
@@ -2162,7 +2207,7 @@ fn sub_edge_gap(
     faces: &[usize],
     full_r: (f64, f64),
     sub: (f64, f64),
-    pcurve_cap: Option<f64>,
+    stated: Option<f64>,
     preserve: bool,
     is_replaced: bool,
     dropped_for_e: &[usize],
@@ -2185,9 +2230,7 @@ fn sub_edge_gap(
         })
         .fold(0.0, f64::max);
     let mut kept_pg: f64 = 0.0;
-    if let Some(s) = pcurve_cap
-        && let Some(given) = raw.pcurves.get(&edge.id)
-    {
+    if let Some(given) = raw.pcurves.get(&edge.id) {
         let mut ts = sample_params(&edge.curve, sub, 8);
         ts.extend((1..64).map(|k| sub.0 + (sub.1 - sub.0) * k as f64 / 64.0));
         for (idx, (id, pc)) in given.iter().enumerate() {
@@ -2199,6 +2242,11 @@ fn sub_edge_gap(
                 if raw.surface_ids.get(&face.id) != Some(id) {
                     continue;
                 }
+                let Some(s) =
+                    pcurve_face_cap(&edge.curve, sub, &face.surface, pc, stated, preserve)
+                else {
+                    continue;
+                };
                 let variants = super::topology::step_pcurve_variants_for(
                     &face.surface,
                     pc,
@@ -3778,8 +3826,7 @@ pub(super) fn tolerate_with(
             GAP_MARGIN * gap
         }
     };
-    let preserve_cap = stated.unwrap_or(0.0).max(MAX_HEAL);
-    let base_pcurve_cap = if preserve { Some(preserve_cap) } else { stated };
+    let preserve_cap = preserve_tolerance_cap(stated);
     let mut force_midway_ids: BTreeSet<u64> = BTreeSet::new();
     'round: for round in 0..MAX_ROUNDS {
         let pass_file = raw.clone();
@@ -3842,7 +3889,7 @@ pub(super) fn tolerate_with(
             let (kept_pg, dropped, pc_gaps) = if already_replaced {
                 (0.0, Vec::new(), Vec::new())
             } else {
-                pcurve_gaps(raw, e, &faces, r, base_pcurve_cap, preserve, too_wide)
+                pcurve_gaps(raw, e, &faces, r, stated, preserve, too_wide)
             };
             let mut gap = faces
                 .iter()
@@ -4010,7 +4057,7 @@ pub(super) fn tolerate_with(
                 && try_split_for_vertex(
                     raw,
                     v,
-                    base_pcurve_cap,
+                    stated,
                     preserve,
                     &mut ranges,
                     &mut edges,
