@@ -44,6 +44,10 @@ pub(super) struct FaceMesh {
     /// At a pole, the parameter-plane direction the pole spans.
     pole: Vec<Option<Vec2>>,
     normal: Vec<Option<Vec3>>,
+    /// Fixed 3-D-to-surface tolerance gap at each boundary vertex (`0.0` on exact faces and for
+    /// all interior refinement vertices), so refinement does not subdivide interior triangles
+    /// chasing a fixed tolerant boundary offset it cannot move.
+    gap: Vec<f64>,
     scale: Vec2,
     curved: bool,
     /// The face's size and the deflections, which size each node's metric.
@@ -162,6 +166,15 @@ pub(super) fn mesh_face(
     for p in loops.iter_mut().flatten() {
         *p = snapped.next().expect("one snapped point per loop point");
     }
+    let face_tolerant = face.loops.iter().any(|&lp| {
+        b.lp(lp).coedges.iter().any(|&co| {
+            let e = b.coedge(co).edge;
+            let ed = b.edge(e);
+            b.edge_tolerance(e) > tol::LINEAR
+                || b.vertex_tolerance(ed.start) > tol::LINEAR
+                || b.vertex_tolerance(ed.end) > tol::LINEAR
+        })
+    });
     let (scale, curved, size) = metric(surf, &loops, &poles, positions, opt);
     let mut fm = FaceMesh {
         cdt: Cdt::new(Vec2::ZERO, Vec2::ZERO),
@@ -171,6 +184,7 @@ pub(super) fn mesh_face(
         inside: Vec::new(),
         pole: vec![None; BOX as usize],
         normal: vec![None; BOX as usize],
+        gap: vec![0.0; BOX as usize],
         scale,
         curved,
         size,
@@ -231,7 +245,15 @@ pub(super) fn mesh_face(
         let at = fm.node_metric(surf, uv, poles.contains_key(&g));
         let v = match fm.cdt.insert(fm.m(uv), at, h) {
             Ok(v) => {
-                fm.push(uv, positions[g as usize], Some(g), poles.get(&g).copied());
+                let pt = positions[g as usize];
+                let pole_dir = poles.get(&g).copied();
+                let b_gap = if face_tolerant && pole_dir.is_none() {
+                    let d = pt.dist(super::point(surf, uv.x, uv.y));
+                    if d > tol::LINEAR { d } else { 0.0 }
+                } else {
+                    0.0
+                };
+                fm.push(uv, pt, Some(g), pole_dir, b_gap);
                 v
             }
             Err(x) if x != NONE && fm.gid[x as usize] == Some(g) => x,
@@ -474,12 +496,13 @@ impl FaceMesh {
         }
     }
 
-    fn push(&mut self, uv: Vec2, pos: Point3, gid: Option<u32>, pole: Option<Vec2>) {
+    fn push(&mut self, uv: Vec2, pos: Point3, gid: Option<u32>, pole: Option<Vec2>, gap: f64) {
         self.uv.push(uv);
         self.pos.push(pos);
         self.gid.push(gid);
         self.pole.push(pole);
         self.normal.push(None);
+        self.gap.push(gap);
     }
 
     /// Marks the triangles inside the face: those on the left of each boundary segment and every
@@ -590,8 +613,18 @@ impl FaceMesh {
                 }
             }
             // Nor does one that faces against the surface at a corner: drawn, its front would face
-            // in there.
-            let facet = (p[1] - p[0]).cross(p[2] - p[0]);
+            // in there. On a locally tolerant face where a boundary vertex sits off the surface,
+            // test the surface-evaluated triangle normal so a narrow strip beside a fixed 3-D
+            // boundary offset does not subdivide forever into folded micro-triangles.
+            let max_gap = self.gap[c[0] as usize]
+                .max(self.gap[c[1] as usize])
+                .max(self.gap[c[2] as usize]);
+            let facet = if max_gap == 0.0 {
+                (p[1] - p[0]).cross(p[2] - p[0])
+            } else {
+                let sp = s.map(|uv| super::point(surf, uv.x, uv.y));
+                (sp[1] - sp[0]).cross(sp[2] - sp[0])
+            };
             let mid = (s[0] + s[1] + s[2]) / 3.0;
             for i in 0..3 {
                 if self.corner_normal(surf, c[i], s[i], mid).dot(facet) <= 0.0 {
@@ -607,9 +640,15 @@ impl FaceMesh {
         let Some(s) = self.sample_uvs(c) else {
             return Verdict::Fine;
         };
+        let gaps = c.map(|v| self.gap[v as usize]);
+        let max_gap = gaps[0].max(gaps[1]).max(gaps[2]);
+        let sp = (max_gap > 0.0).then(|| s.map(|uv| super::point(surf, uv.x, uv.y)));
         let fixed = self.cdt.fixed[t as usize];
         // A boundary segment is shared with the next face and never split here; what the surface
-        // strays from it is the edge's error, so the centroid may stray that much more.
+        // strays from it is the edge's error, so the centroid may stray that much more. On a
+        // locally tolerant triangle (`max_gap > 0.0`), measure sag purely on the surface (`sp`) so
+        // refinement never chases a fixed 3-D boundary gap yet still refines genuinely curved
+        // interior chords and centroids down to `opt.linear`.
         let mut allow: f64 = 0.0;
         let mut worst: Option<(f64, Vec2)> = None;
         let mut bad = false;
@@ -618,7 +657,17 @@ impl FaceMesh {
             if self.same_point(c[i], c[j]) {
                 continue;
             }
-            let (dev, mid) = self.side_stray(surf, c[i], c[j]);
+            let (dev, mid) = if let Some(ref sp) = sp
+                && (gaps[i] > 0.0 || gaps[j] > 0.0)
+            {
+                let ua = self.facing(c[i], self.uv[c[j] as usize]);
+                let ub = self.facing(c[j], self.uv[c[i] as usize]);
+                let mid = (ua + ub) * 0.5;
+                let d = super::point(surf, mid.x, mid.y).dist((sp[i] + sp[j]) * 0.5);
+                (d, mid)
+            } else {
+                self.side_stray(surf, c[i], c[j])
+            };
             if on_boundary {
                 allow = allow.max(dev);
                 continue;
@@ -641,7 +690,11 @@ impl FaceMesh {
             }
         }
         let cuv = (s[0] + s[1] + s[2]) / 3.0;
-        let cdev = super::point(surf, cuv.x, cuv.y).dist((p[0] + p[1] + p[2]) / 3.0);
+        let c_mid = match sp {
+            Some(sp) => (sp[0] + sp[1] + sp[2]) / 3.0,
+            None => (p[0] + p[1] + p[2]) / 3.0,
+        };
+        let cdev = super::point(surf, cuv.x, cuv.y).dist(c_mid);
         if cdev > opt.linear + allow {
             bad = true;
             if worst.is_none_or(|w| cdev - allow > w.0) {
@@ -738,7 +791,7 @@ impl FaceMesh {
         let metric = self.node_metric(surf, uv, false);
         let v = self.cdt.insert_at(m, metric, loc).ok()?;
         let q = at.unwrap_or_else(|| super::point(surf, uv.x, uv.y));
-        self.push(uv, q, None, None);
+        self.push(uv, q, None, None, 0.0);
         self.inside.resize(self.cdt.tri.len(), true);
         debug_assert!(self.cdt.tri.len() >= n_before);
         Some(v)
@@ -872,7 +925,7 @@ impl FaceMesh {
         let metric = self.node_metric(surf, uv, false);
         self.cdt.push_point(m, metric, t);
         self.cdt.split_edge(t, k, v);
-        self.push(uv, super::point(surf, uv.x, uv.y), None, None);
+        self.push(uv, super::point(surf, uv.x, uv.y), None, None, 0.0);
         self.inside.resize(self.cdt.tri.len(), true);
     }
 

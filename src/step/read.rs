@@ -36,17 +36,33 @@ pub struct ReadOptions {
     /// flagged against the faces round it is still turned ([`TurnedBound`]), and units and
     /// placements still apply: none of those moves geometry.
     pub strict: bool,
+    /// Preserve the file's own 3-D edge curves, 2-D trimming `PCURVE`s, and vertex coordinates
+    /// verbatim wherever local tolerances within [`heal::MAX_SHARE`] of adjacent edges can hold
+    /// them, refitting or repairing an edge only when keeping it as imported cannot form a valid
+    /// solid (and recording each such refitted or collapsed edge in [`Import::refitted_edges`]).
+    pub preserve: bool,
 }
 
 impl ReadOptions {
     #[deprecated(since = "2.1.0", note = "use `ReadOptions::default().strict(..)`")]
     pub const fn new(strict: bool) -> ReadOptions {
-        ReadOptions { strict }
+        ReadOptions {
+            strict,
+            preserve: false,
+        }
     }
 
     /// These options with [`strict`](ReadOptions::strict) set to `on`.
     pub const fn strict(self, on: bool) -> ReadOptions {
         ReadOptions { strict: on, ..self }
+    }
+
+    /// These options with [`preserve`](ReadOptions::preserve) set to `on`.
+    pub const fn preserve(self, on: bool) -> ReadOptions {
+        ReadOptions {
+            preserve: on,
+            ..self
+        }
     }
 }
 
@@ -66,6 +82,9 @@ pub struct Import {
     /// One entry per placed solid kept as the file has it, with local tolerances, in placement
     /// order.
     pub tolerant: Vec<Tolerant>,
+    /// Imported edges whose geometry had to be refitted or collapsed so a placed solid could form
+    /// a valid B-rep, in placement order.
+    pub refitted_edges: Vec<RefittedEdge>,
     /// Every place a placed solid passes through or touches itself, in placement order. Such a
     /// solid is kept as the file has it: an imported mesh stitched with folds microns deep is still
     /// the part, and other systems keep it too.
@@ -313,6 +332,28 @@ pub struct Healing {
     pub what: String,
     /// The largest distance any of its surfaces moved, which bounds how far its faces moved.
     pub surfaces: f64,
+}
+
+/// An imported edge whose geometry had to be refitted or collapsed during a read so the solid
+/// could form a valid B-rep.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct RefittedEdge {
+    /// The solid's position among `Import::brep`'s solids.
+    pub index: usize,
+    /// The solid's STEP instance.
+    pub solid_step_id: u64,
+    /// The `EDGE_CURVE` STEP instance (or `0` if synthetic).
+    pub edge_step_id: u64,
+    /// Two reference points naming the edge in placed model space (mm): `[start, end]` for an
+    /// open edge, or `[start, midpoint]` for a closed edge.
+    pub endpoints: [Point3; 2],
+    /// Whether the original edge was closed (`start == end`).
+    pub closed: bool,
+    /// The largest distance the edge moved from the file's curve, in mm.
+    pub moved: f64,
+    /// Why the edge could not be kept as imported.
+    pub reason: String,
 }
 
 const SOLIDS: [&str; 4] = [
@@ -1057,10 +1098,11 @@ pub(super) fn read_in(
     keys.sort_unstable();
     keys.dedup();
     ctx.poll()?;
-    let built = build_all(ctx, &file, &keys, options.strict)?;
+    let built = build_all(ctx, &file, &keys, *options)?;
     let mut out = Brep::new();
     let mut healed = Vec::new();
     let mut tolerant = Vec::new();
+    let mut refitted_edges = Vec::new();
     let mut crossed = Vec::new();
     let mut turned_bounds = Vec::new();
     let mut crossings: HashMap<Key, Vec<check::SelfCrossing>> = HashMap::default();
@@ -1077,7 +1119,7 @@ pub(super) fn read_in(
         ctx.poll()?;
         match &built[&pl.key()] {
             Err(e) => rejected.push(format!("#{}: {e}", pl.solid)),
-            Ok((b, names, (edges, vertices), heal, stated, turned)) => {
+            Ok((b, names, (edges, vertices), heal, stated, turned, refitted)) => {
                 let found = crossings
                     .entry(pl.key())
                     .or_insert_with(|| check::self_crossings(b))
@@ -1116,6 +1158,20 @@ pub(super) fn read_in(
                         at: pl.at.place_scaled_point(h.at),
                         what: h.what.clone(),
                         surfaces: h.surfaces,
+                    });
+                }
+                for (k, r) in refitted {
+                    refitted_edges.push(RefittedEdge {
+                        index: index + k,
+                        solid_step_id: pl.solid,
+                        edge_step_id: r.edge_step_id,
+                        endpoints: [
+                            pl.at.place_scaled_point(r.endpoints[0]),
+                            pl.at.place_scaled_point(r.endpoints[1]),
+                        ],
+                        closed: r.closed,
+                        moved: r.moved,
+                        reason: r.reason.clone(),
                     });
                 }
                 if b.has_tolerances() {
@@ -1219,6 +1275,7 @@ pub(super) fn read_in(
         placement_adjustments: adjustments.into_values().collect(),
         healed,
         tolerant,
+        refitted_edges,
         crossed,
         separated: Vec::new(),
         turned_bounds,
@@ -1394,6 +1451,7 @@ type Built = std::result::Result<
         Vec<(usize, Healed)>,
         Option<f64>,
         Vec<(usize, usize)>,
+        Vec<(usize, super::heal::RawRefittedEdge)>,
     ),
     String,
 >;
@@ -1496,7 +1554,12 @@ fn guarded<C, T>(
 ///
 /// Each thread polls `ctx` before it takes a solid, and healing polls within a solid, so a cancel
 /// stops every thread at its next poll and the whole build returns [`Error::Canceled`].
-fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashMap<Key, Built>> {
+fn build_all(
+    ctx: &Ctx,
+    file: &File,
+    keys: &[Key],
+    options: ReadOptions,
+) -> Result<HashMap<Key, Built>> {
     ctx.enter(Stage::Building, Some(keys.len()));
     let inner = ctx.clone_without_progress();
     let mut order: Vec<(usize, usize)> = keys
@@ -1517,9 +1580,17 @@ fn build_all(ctx: &Ctx, file: &File, keys: &[Key], strict: bool) -> Result<HashM
                 || Geometry::new(file),
                 |geo| {
                     geo.use_scaled(context, f64::from_bits(scale))
-                        .and_then(|_| topology::solid(&inner, geo, solid, strict))
-                        .map(|(b, names, sources, healed, turned)| {
-                            (b, names, sources, healed, geo.uncertainty(), turned)
+                        .and_then(|_| topology::solid(&inner, geo, solid, options))
+                        .map(|(b, names, sources, healed, turned, refitted)| {
+                            (
+                                b,
+                                names,
+                                sources,
+                                healed,
+                                geo.uncertainty(),
+                                turned,
+                                refitted,
+                            )
                         })
                         .map_err(|e| e.to_string())
                 },

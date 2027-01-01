@@ -1141,6 +1141,9 @@ fn fit_faces(
     uses: &[CoedgeId],
     opt: &MeshOptions,
 ) -> Vec<f64> {
+    let tolerant = uses
+        .first()
+        .is_some_and(|&co| b.edge_tolerance(b.coedge(co).edge) > crate::tol::LINEAR);
     for _ in 0..24 {
         let mut split = vec![false; ts.len().saturating_sub(1)];
         for &co in uses {
@@ -1149,16 +1152,30 @@ fn fit_faces(
             if reversed {
                 order.reverse();
             }
-            let uvs = b.coedge_uvs(co, &order);
-            let surface = &b.face(b.coedge_face(co)).surface;
             let n = ts.len() - 1;
+            let (uvs, half_uvs): (Vec<Vec2>, Vec<Vec2>) = if tolerant && n > 0 {
+                let mut both = Vec::with_capacity(2 * order.len() - 1);
+                for w in order.windows(2) {
+                    both.push(w[0]);
+                    both.push(0.5 * (w[0] + w[1]));
+                }
+                both.push(order[n]);
+                let all = b.coedge_uvs(co, &both);
+                let ends = (0..=n).map(|k| all[2 * k]).collect();
+                let mids = (0..n).map(|k| all[2 * k + 1]).collect();
+                (ends, mids)
+            } else {
+                (b.coedge_uvs(co, &order), Vec::new())
+            };
+            let surface = &b.face(b.coedge_face(co)).surface;
             for k in 0..n {
                 let mid = (uvs[k] + uvs[k + 1]) * 0.5;
                 let (ta, tb) = (order[k], order[k + 1]);
+                let (pa, pb) = (c.eval(ta), c.eval(tb));
                 let on_curve = c.eval(0.5 * (ta + tb));
                 // A step shorter than the deflection cannot stray by more than it; one that
                 // still seems to stray is a parameter-plane jump that splitting cannot mend.
-                let short = c.eval(ta).dist(c.eval(tb)) <= opt.linear;
+                let short = pa.dist(pb) <= opt.linear;
                 // A straight edge along a twisted surface's ruling meets the surface everywhere,
                 // but the triangles on it can only follow the surface's turn if it is sampled.
                 // The middle counts too: a loft side's normal can turn away and back between
@@ -1172,10 +1189,23 @@ fn fit_faces(
                 let (na, nm) = (inward(uvs[k]), surface.normal(mid.x, mid.y));
                 let nb = inward(uvs[k + 1]);
                 let turn = na.angle(nb).max(na.angle(nm)).max(nm.angle(nb));
+                // On a locally tolerant edge whose 3-D curve sits off `surface` by a fixed gap,
+                // compare the surface over the UV chord midpoint against the surface at the
+                // coedge's own midpoint image (plus the 3-D curve chord sag) so `fit_faces` does
+                // not subdivide every tolerant edge down to `opt.linear`-long micro-segments.
+                let strays = if tolerant {
+                    let uv_m = half_uvs[k];
+                    let sa = point(surface, uvs[k].x, uvs[k].y);
+                    let sb = point(surface, uvs[k + 1].x, uvs[k + 1].y);
+                    let sm = point(surface, uv_m.x, uv_m.y);
+                    point(surface, mid.x, mid.y).dist(sm) > opt.linear
+                        || sm.dist((sa + sb) * 0.5) > opt.linear
+                        || ((pa + pb) * 0.5).dist(on_curve) > opt.linear
+                } else {
+                    point(surface, mid.x, mid.y).dist(on_curve) > opt.linear
+                };
                 if !short
-                    && (point(surface, mid.x, mid.y).dist(on_curve) > opt.linear
-                        || turn > opt.angular
-                        || tips_over(surface, mid, c, ta, tb, opt))
+                    && (strays || turn > opt.angular || tips_over(surface, mid, c, ta, tb, opt))
                 {
                     split[if reversed { n - 1 - k } else { k }] = true;
                 }

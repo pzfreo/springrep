@@ -886,3 +886,64 @@ fn a_list_of_faces_is_empty_or_names_each_of_the_bodys_once() {
     refused(&all, &MeshOptions::within(0.0));
     refused(&[], &MeshOptions::new(0.1, f64::NAN));
 }
+
+#[test]
+fn locally_tolerant_curved_face_meshes_finely_and_watertightly() {
+    use crate::boolean::intersection;
+    use crate::geom::{BSpline, Curve};
+    // Build a curved quarter-cylinder wedge and perturb one straight boundary edge by 0.035 mm
+    // off the cylindrical surface (held by a 0.045 mm local tolerance), then tessellate at
+    // 0.005 mm (7x finer than the boundary gap) to verify refinement stays bounded and watertight.
+    let cyl = primitive::cylinder(&Frame::WORLD, 20.0, 15.0, "c").unwrap();
+    let oct = primitive::block(&Frame::WORLD, Vec3::new(25.0, 25.0, 15.0), "q").unwrap();
+    let mut b = intersection(&cyl, &oct).unwrap();
+    let fine = MeshOptions::within(0.005);
+    let exact_tris = tessellate(&b, &fine).unwrap().triangles.len();
+    // Find the vertical edge at (20, 0, 0) -> (20, 0, 15) on the cylindrical face and bow it
+    // outward by 0.035 mm in +X, moving its top vertex by +0.025 mm in +X as an imported tolerant edge.
+    let target_edge = b
+        .edge_ids()
+        .find(|&eid| {
+            let ed = b.edge(eid);
+            let ps = b.vertex(ed.start).point;
+            let pe = b.vertex(ed.end).point;
+            (ps.x - 20.0).abs() < 1e-9
+                && ps.y.abs() < 1e-9
+                && (pe.x - 20.0).abs() < 1e-9
+                && pe.y.abs() < 1e-9
+        })
+        .expect("vertical seam edge on curved face");
+    let ed = b.edge(target_edge).clone();
+    let (v_bot, v_top) = if b.vertex(ed.start).point.z < b.vertex(ed.end).point.z {
+        (ed.start, ed.end)
+    } else {
+        (ed.end, ed.start)
+    };
+    let p_bot = b.vertex(v_bot).point;
+    let p_top = b.vertex(v_top).point;
+    // Bow the 15 mm vertical edge outward from both the cylinder (r = 20) and the y = 0 plane by
+    // ~0.030 mm at its midpoint (control point at (20.050, -0.030, 7.5)), held by a 0.045 mm local
+    // edge/vertex tolerance, then mesh at 0.005 mm (6x finer than the boundary tolerance gap).
+    let ctrl = if ed.start == v_bot {
+        vec![p_bot, Vec3::new(20.050, -0.030, 7.5), p_top]
+    } else {
+        vec![p_top, Vec3::new(20.050, -0.030, 7.5), p_bot]
+    };
+    let bowed = BSpline::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], ctrl).unwrap();
+    b.recurve_edge(target_edge, Curve::BSpline(bowed), (0.0, 1.0));
+    b.set_vertex_tolerance(v_top, 0.045);
+    b.set_vertex_tolerance(v_bot, 0.045);
+    b.set_edge_tolerance(target_edge, 0.045);
+    assert_eq!(crate::check::check(&b), []);
+    let m = tessellate(&b, &fine).unwrap();
+    let s = b.solid_ids().next().unwrap();
+    let rep = report(&b, &m, s);
+    assert!(rep.watertight(), "expected watertight mesh, got {rep:?}");
+    assert_eq!(rep.degenerate_triangles, 0);
+    assert!(
+        m.triangles.len() <= 2 * exact_tris,
+        "tolerant boundary strip must not explode triangle count: {} vs exact {}",
+        m.triangles.len(),
+        exact_tris
+    );
+}

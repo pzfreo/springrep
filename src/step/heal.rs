@@ -1601,6 +1601,16 @@ pub(super) struct Tolerated {
     pub moved: Option<Healed>,
 }
 
+/// Per-edge refit or collapse diagnostic measured in unplaced scaled solid space (mm).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RawRefittedEdge {
+    pub edge_step_id: u64,
+    pub endpoints: [Point3; 2],
+    pub closed: bool,
+    pub moved: f64,
+    pub reason: String,
+}
+
 /// How much wider than the largest gap sampled along an edge its tolerance is: the gap between
 /// samples can be larger than at them.
 pub(super) const GAP_MARGIN: f64 = 1.5;
@@ -1608,15 +1618,56 @@ pub(super) const GAP_MARGIN: f64 = 1.5;
 /// The range of edge `e` between its vertices as the file places them, which may lie off its
 /// curve; `None` where they give no stretch of it.
 fn file_range(raw: &Raw, e: usize) -> Option<(f64, f64)> {
+    file_range_with(raw, e, false)
+}
+
+fn file_range_with(raw: &Raw, e: usize, preserve: bool) -> Option<(f64, f64)> {
     let edge = &raw.edges[e];
     let c = &edge.curve;
+    let ps = raw.points[edge.start];
+    let pe = raw.points[edge.end];
+    if preserve
+        && matches!(c, Curve::BSpline(_) | Curve::Nurbs(_))
+        && c.period().is_none()
+        && edge.start != edge.end
+    {
+        let (d0, d1) = c.domain();
+        if d0.is_finite() && d1.is_finite() && d1 > d0 {
+            let unsplit = raw.edges.iter().filter(|ed| ed.id == edge.id).count() == 1;
+            if unsplit {
+                let d_start = c.eval(d0).dist(ps);
+                let d_end = c.eval(d1).dist(pe);
+                if d_start <= MAX_HEAL && d_end <= MAX_HEAL {
+                    let (mut t0, mut t1) = (param_of(c, ps), param_of(c, pe));
+                    let p0_proj_d = c.eval(t0).dist(ps);
+                    let p1_proj_d = c.eval(t1).dist(pe);
+                    let snap_start = d_start <= tol::LINEAR
+                        || (p0_proj_d > tol::LINEAR
+                            && d_start <= 4.0 * p0_proj_d
+                            && edge_length(c, (d0.min(t0), d0.max(t0)))
+                                <= 2.0 * d_start + tol::LINEAR);
+                    let snap_end = d_end <= tol::LINEAR
+                        || (p1_proj_d > tol::LINEAR
+                            && d_end <= 4.0 * p1_proj_d
+                            && edge_length(c, (t1.min(d1), t1.max(d1)))
+                                <= 2.0 * d_end + tol::LINEAR);
+                    if snap_start {
+                        t0 = d0;
+                    }
+                    if snap_end {
+                        t1 = d1;
+                    }
+                    if t0.is_finite() && t1.is_finite() && t1 > t0 {
+                        return Some((t0, t1));
+                    }
+                }
+            }
+        }
+    }
     if let Some(r) = range_of(raw, e) {
         return Some(r);
     }
-    let (t0, t1) = (
-        param_of(c, raw.points[edge.start]),
-        param_of(c, raw.points[edge.end]),
-    );
+    let (t0, t1) = (param_of(c, ps), param_of(c, pe));
     let r = match c.period() {
         Some(p) if edge.start == edge.end => (t0, t0 + p),
         Some(p) => (t0, t0 + (t1 - t0).rem_euclid(p)),
@@ -1684,6 +1735,7 @@ fn file_uv(pc: &PCurve, t: f64) -> Option<Vec2> {
 /// An upper bound on the distance to this face from a point of the file
 /// curve over `r`, ignoring any pcurve index listed in `dropped`. An extrapolated image
 /// is not a point of the bounded patch.
+#[allow(clippy::too_many_arguments)]
 fn file_distance(
     raw: &Raw,
     e: usize,
@@ -1692,54 +1744,70 @@ fn file_distance(
     t: f64,
     dropped: &[usize],
     allow_remap: bool,
+    preserve: bool,
 ) -> Option<f64> {
     let face = &raw.faces[f];
-    let Surface::Nurbs(n) = &face.surface else {
+    if !preserve && !matches!(&face.surface, Surface::Nurbs(_)) {
         return None;
-    };
+    }
     let id = raw.surface_ids.get(&face.id)?;
     let edge = &raw.edges[e];
     let given = raw.pcurves.get(&edge.id)?;
-    let ((u0, u1), (v0, v1)) = n.domain();
     let p = edge.curve.eval(t);
     let r_span = r.1 - r.0;
-    let eval_dist = |uv: Vec2| {
-        let u = if n.u_period().is_some() {
-            uv.x
-        } else {
-            uv.x.clamp(u0, u1)
-        };
-        let v = if n.v_period().is_some() {
-            uv.y
-        } else {
-            uv.y.clamp(v0, v1)
-        };
-        n.eval(u, v).dist(p)
+    let eval_dist = |uv: Vec2| match &face.surface {
+        Surface::Nurbs(n) => {
+            let ((u0, u1), (v0, v1)) = n.domain();
+            let u = if n.u_period().is_some() {
+                uv.x
+            } else {
+                uv.x.clamp(u0, u1)
+            };
+            let v = if n.v_period().is_some() {
+                uv.y
+            } else {
+                uv.y.clamp(v0, v1)
+            };
+            n.eval(u, v).dist(p)
+        }
+        s => s.eval(uv.x, uv.y).dist(p),
     };
     given
         .iter()
         .enumerate()
         .filter(|(idx, (key, _))| key == id && !dropped.contains(idx))
         .filter_map(|(_, (_, pc))| {
-            let mut best = file_uv(pc, t).map(eval_dist);
-            let dom = match pc {
-                PCurve::Spline { uv } => Some(uv.domain()),
-                PCurve::Rational { uv } => Some(uv.domain()),
-                _ => None,
-            };
-            if allow_remap
-                && let Some((s0, s1)) = dom
-                && r_span.abs() > 1e-12
-                && (s1 - s0).abs() > 1e-12
-            {
-                let frac = (t - r.0) / r_span;
-                for s in [s0 + frac * (s1 - s0), s1 - frac * (s1 - s0)] {
-                    if let Some(d) = file_uv(pc, s).map(eval_dist) {
-                        best = Some(best.map_or(d, |b| b.min(d)));
+            let variants =
+                super::topology::step_pcurve_variants_for(&face.surface, pc, raw.units, preserve);
+            variants
+                .iter()
+                .filter_map(|variant| {
+                    let mut best = file_uv(variant, t)
+                        .filter(|&uv| super::topology::valid_surface_uv(&face.surface, uv))
+                        .map(eval_dist);
+                    let dom = match variant {
+                        PCurve::Spline { uv } => Some(uv.domain()),
+                        PCurve::Rational { uv } => Some(uv.domain()),
+                        _ => None,
+                    };
+                    if allow_remap
+                        && let Some((s0, s1)) = dom
+                        && r_span.abs() > 1e-12
+                        && (s1 - s0).abs() > 1e-12
+                    {
+                        let frac = (t - r.0) / r_span;
+                        for s in [s0 + frac * (s1 - s0), s1 - frac * (s1 - s0)] {
+                            if let Some(d) = file_uv(variant, s)
+                                .filter(|&uv| super::topology::valid_surface_uv(&face.surface, uv))
+                                .map(eval_dist)
+                            {
+                                best = Some(best.map_or(d, |b| b.min(d)));
+                            }
+                        }
                     }
-                }
-            }
-            best
+                    best
+                })
+                .min_by(f64::total_cmp)
         })
         .min_by(f64::total_cmp)
 }
@@ -1762,7 +1830,8 @@ fn pcurve_gaps(
     e: usize,
     faces: &[usize],
     r: (f64, f64),
-    stated: Option<f64>,
+    pcurve_cap: Option<f64>,
+    preserve: bool,
     too_wide: impl Fn(f64) -> bool,
 ) -> (f64, Vec<usize>, Vec<(usize, f64)>) {
     let edge = &raw.edges[e];
@@ -1781,16 +1850,19 @@ fn pcurve_gaps(
             if raw.surface_ids.get(&face.id) != Some(id) {
                 continue;
             }
-            let variants = super::topology::step_pcurve_variants(&face.surface, pc, raw.units);
+            let variants =
+                super::topology::step_pcurve_variants_for(&face.surface, pc, raw.units, preserve);
             if variants.is_empty() {
                 continue;
             }
             let measure_gap = |cand: &PCurve| {
                 ts.iter()
                     .map(|&t| {
-                        file_uv(cand, t).map_or(f64::INFINITY, |uv| {
-                            face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
-                        })
+                        file_uv(cand, t)
+                            .filter(|&uv| super::topology::valid_surface_uv(&face.surface, uv))
+                            .map_or(f64::INFINITY, |uv| {
+                                face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
+                            })
                     })
                     .fold(0.0, f64::max)
             };
@@ -1814,7 +1886,7 @@ fn pcurve_gaps(
         }
         if let Some(gap) = pc_max {
             gaps.push((idx, gap));
-            if let Some(s) = stated
+            if let Some(s) = pcurve_cap
                 && gap <= s
             {
                 if too_wide(gap) {
@@ -2083,12 +2155,15 @@ fn split_param_at_length(c: &Curve, r: (f64, f64), from_start: bool, target: f64
 
 /// The gap of edge `e` over sub-range `sub`, keeping the exact curve and pcurve choices already
 /// decided for the whole edge (`is_replaced` and `dropped_for_e`).
+#[allow(clippy::too_many_arguments)]
 fn sub_edge_gap(
     raw: &Raw,
     e: usize,
     faces: &[usize],
+    full_r: (f64, f64),
     sub: (f64, f64),
-    stated: Option<f64>,
+    pcurve_cap: Option<f64>,
+    preserve: bool,
     is_replaced: bool,
     dropped_for_e: &[usize],
 ) -> f64 {
@@ -2099,16 +2174,18 @@ fn sub_edge_gap(
             .map(|&f| curve_gap(&edge.curve, sub, &raw.faces[f].surface))
             .fold(0.0, f64::max);
     }
+    let unsplit = raw.edges.iter().filter(|ed| ed.id == edge.id).count() == 1;
     let curve_g = faces
         .iter()
         .map(|&f| {
             curve_gap_with(&edge.curve, sub, &raw.faces[f].surface, |t| {
-                file_distance(raw, e, f, sub, t, dropped_for_e, false).unwrap_or(f64::INFINITY)
+                file_distance(raw, e, f, full_r, t, dropped_for_e, unsplit, preserve)
+                    .unwrap_or(f64::INFINITY)
             })
         })
         .fold(0.0, f64::max);
     let mut kept_pg: f64 = 0.0;
-    if let Some(s) = stated
+    if let Some(s) = pcurve_cap
         && let Some(given) = raw.pcurves.get(&edge.id)
     {
         let mut ts = sample_params(&edge.curve, sub, 8);
@@ -2122,22 +2199,42 @@ fn sub_edge_gap(
                 if raw.surface_ids.get(&face.id) != Some(id) {
                     continue;
                 }
-                let variants = super::topology::step_pcurve_variants(&face.surface, pc, raw.units);
+                let variants = super::topology::step_pcurve_variants_for(
+                    &face.surface,
+                    pc,
+                    raw.units,
+                    preserve,
+                );
                 if variants.is_empty() {
                     continue;
                 }
-                let g = variants
-                    .iter()
-                    .map(|variant| {
-                        ts.iter()
-                            .map(|&t| {
-                                file_uv(variant, t).map_or(f64::INFINITY, |uv| {
+                let measure_cand = |cand: &PCurve| {
+                    ts.iter()
+                        .map(|&t| {
+                            file_uv(cand, t)
+                                .filter(|&uv| super::topology::valid_surface_uv(&face.surface, uv))
+                                .map_or(f64::INFINITY, |uv| {
                                     face.surface.eval(uv.x, uv.y).dist(edge.curve.eval(t))
                                 })
-                            })
-                            .fold(0.0, f64::max)
-                    })
-                    .fold(f64::INFINITY, f64::min);
+                        })
+                        .fold(0.0, f64::max)
+                };
+                let mut g = f64::INFINITY;
+                for variant in &variants {
+                    g = g.min(measure_cand(variant));
+                    if unsplit && g > tol::LINEAR {
+                        for rev in [false, true] {
+                            if let Some(remapped) = super::topology::remap_pcurve_domain(
+                                variant, full_r.0, full_r.1, rev,
+                            ) {
+                                g = g.min(measure_cand(&remapped));
+                            }
+                        }
+                    }
+                    if g <= tol::LINEAR {
+                        break;
+                    }
+                }
                 if g <= s {
                     kept_pg = kept_pg.max(g);
                 }
@@ -2156,7 +2253,8 @@ fn sub_edge_gap(
 fn try_split_for_vertex(
     raw: &mut Raw,
     v: usize,
-    stated: Option<f64>,
+    pcurve_cap: Option<f64>,
+    preserve: bool,
     ranges: &mut Vec<(f64, f64)>,
     edges: &mut Vec<f64>,
     replaced: &mut Vec<usize>,
@@ -2247,8 +2345,10 @@ fn try_split_for_vertex(
                 raw,
                 e,
                 &faces,
+                r,
                 sub_first,
-                stated,
+                pcurve_cap,
+                preserve,
                 is_replaced,
                 &dropped_for_e,
             );
@@ -2256,8 +2356,10 @@ fn try_split_for_vertex(
                 raw,
                 e,
                 &faces,
+                r,
                 sub_second,
-                stated,
+                pcurve_cap,
+                preserve,
                 is_replaced,
                 &dropped_for_e,
             );
@@ -2300,6 +2402,81 @@ fn try_split_for_vertex(
 
     for plan in plans {
         let r = ranges[plan.edge];
+        let eid = raw.edges[plan.edge].id;
+        // If `eid` is not yet split and carries domain-mismatched 2-D spline/rational pcurves
+        // (e.g. normalized `[0, 1]` over a `[0, L]` 3-D curve), pre-remap them onto `r` once so
+        // both split halves evaluate and trim the exact 2-D pcurves over their own sub-ranges.
+        if !plan.is_replaced && eid != 0 && raw.edges.iter().filter(|ed| ed.id == eid).count() == 1
+        {
+            let curve = raw.edges[plan.edge].curve.clone();
+            let mut faces = raw.edges[plan.edge].faces.clone();
+            faces.sort_unstable();
+            faces.dedup();
+            let units = raw.units;
+            let mut ts = sample_params(&curve, r, 8);
+            ts.extend((1..16).map(|k| r.0 + (r.1 - r.0) * k as f64 / 16.0));
+            let face_surfs: Vec<(Option<u64>, Surface)> = faces
+                .iter()
+                .map(|&fi| {
+                    (
+                        raw.surface_ids.get(&raw.faces[fi].id).copied(),
+                        raw.faces[fi].surface.clone(),
+                    )
+                })
+                .collect();
+            if let Some(pcs) = raw.pcurves.get_mut(&eid) {
+                for (sid, pc) in pcs.iter_mut() {
+                    if !matches!(pc, PCurve::Spline { .. } | PCurve::Rational { .. }) {
+                        continue;
+                    }
+                    let eval_pc_gap = |cand: &PCurve| -> f64 {
+                        let mut worst = f64::INFINITY;
+                        for (fsid, surf) in &face_surfs {
+                            if *fsid != Some(*sid) {
+                                continue;
+                            }
+                            for variant in super::topology::step_pcurve_variants_for(
+                                surf, cand, units, preserve,
+                            ) {
+                                let g = ts
+                                    .iter()
+                                    .map(|&t| {
+                                        file_uv(&variant, t)
+                                            .filter(|&uv| {
+                                                super::topology::valid_surface_uv(surf, uv)
+                                            })
+                                            .map_or(f64::INFINITY, |uv| {
+                                                surf.eval(uv.x, uv.y).dist(curve.eval(t))
+                                            })
+                                    })
+                                    .fold(0.0, f64::max);
+                                worst = worst.min(g);
+                            }
+                        }
+                        worst
+                    };
+                    let base_g = eval_pc_gap(pc);
+                    if base_g > tol::LINEAR {
+                        let mut best_remap: Option<(f64, PCurve)> = None;
+                        for rev in [false, true] {
+                            if let Some(remapped) =
+                                super::topology::remap_pcurve_domain(pc, r.0, r.1, rev)
+                            {
+                                let rg = eval_pc_gap(&remapped);
+                                if rg + tol::LINEAR < base_g
+                                    && best_remap.as_ref().is_none_or(|(bg, _)| rg < *bg)
+                                {
+                                    best_remap = Some((rg, remapped));
+                                }
+                            }
+                        }
+                        if let Some((_, remapped)) = best_remap {
+                            *pc = remapped;
+                        }
+                    }
+                }
+            }
+        }
         let (_, half) = super::topology::split_read_edge(raw, plan.edge, plan.t_split);
         if let Some(&h) = raw.held_edges.get(&plan.edge) {
             raw.held_edges.insert(half, h);
@@ -2318,9 +2495,61 @@ fn try_split_for_vertex(
     true
 }
 
+/// For each vertex in `raw`, an effective shortest-edge cap `(0.45 / MAX_SHARE) * d_min` derived
+/// from the nearest distinct vertex `w != v` in the same shell within `2 * GAP_MARGIN * max_gap`,
+/// ensuring preserved local vertex tolerances never overlap (`tol(v) + tol(w) < dist(v, w)`).
+fn same_shell_vertex_room(raw: &Raw, max_gap: f64) -> Vec<f64> {
+    let mut room = vec![f64::INFINITY; raw.points.len()];
+    let reach = 2.0 * GAP_MARGIN * max_gap.max(MAX_HEAL);
+    for shell in &raw.shells {
+        let mut vs: Vec<usize> = Vec::new();
+        for &f in shell {
+            if f >= raw.faces.len() {
+                continue;
+            }
+            let face = &raw.faces[f];
+            for (_, uses) in &face.bounds {
+                for u in uses {
+                    let ed = &raw.edges[u.edge];
+                    vs.push(ed.start);
+                    vs.push(ed.end);
+                }
+            }
+            vs.extend_from_slice(&face.points);
+        }
+        vs.sort_unstable();
+        vs.dedup();
+        vs.sort_by(|&a, &b| raw.points[a].x.total_cmp(&raw.points[b].x));
+        for (i, &va) in vs.iter().enumerate() {
+            let pa = raw.points[va];
+            if !(pa.x.is_finite() && pa.y.is_finite() && pa.z.is_finite()) {
+                continue;
+            }
+            for &vb in &vs[i + 1..] {
+                let pb = raw.points[vb];
+                if pb.x - pa.x > reach {
+                    break;
+                }
+                let d = pa.dist(pb);
+                if d > tol::LINEAR {
+                    let cap = (0.45 / MAX_SHARE) * d;
+                    room[va] = room[va].min(cap);
+                    room[vb] = room[vb].min(cap);
+                }
+            }
+        }
+    }
+    room
+}
+
 /// Recomputes each vertex's tolerance and shortest incident edge from the current `raw`, `ranges`,
 /// and `edges`.
-fn recompute_vertices(raw: &Raw, ranges: &[(f64, f64)], edges: &[f64]) -> (Vec<f64>, Vec<f64>) {
+fn recompute_vertices(
+    raw: &Raw,
+    ranges: &[(f64, f64)],
+    edges: &[f64],
+    room_cap: Option<&[f64]>,
+) -> (Vec<f64>, Vec<f64>) {
     let widened = |gap: f64| {
         if gap <= tol::LINEAR {
             tol::LINEAR
@@ -2329,7 +2558,16 @@ fn recompute_vertices(raw: &Raw, ranges: &[(f64, f64)], edges: &[f64]) -> (Vec<f
         }
     };
     let mut vertices = vec![tol::LINEAR; raw.points.len()];
-    let mut shortest = vec![f64::INFINITY; raw.points.len()];
+    let mut shortest = match room_cap {
+        Some(cap) => {
+            let mut s = vec![f64::INFINITY; raw.points.len()];
+            for (dst, &c) in s.iter_mut().zip(cap) {
+                *dst = c;
+            }
+            s
+        }
+        None => vec![f64::INFINITY; raw.points.len()],
+    };
     for (e, edge) in raw.edges.iter().enumerate() {
         let r = ranges[e];
         let length = edge_length(&edge.curve, r);
@@ -3508,20 +3746,31 @@ pub(super) fn tolerate(
     raw: &mut Raw,
     stated: Option<f64>,
 ) -> std::result::Result<Tolerated, String> {
+    tolerate_with(ctx, raw, stated, false, true)
+}
+
+pub(super) fn tolerate_with(
+    ctx: &Ctx,
+    raw: &mut Raw,
+    stated: Option<f64>,
+    preserve: bool,
+    repair_topology: bool,
+) -> std::result::Result<Tolerated, String> {
     const MAX_ROUNDS: usize = 64;
     let collapse_limit = stated.unwrap_or(1e-2).min(MAX_HEAL);
     let mut pre_replaced: Vec<usize> = Vec::new();
     let mut face_origin: Vec<usize> = (0..raw.faces.len()).collect();
-    let mut extra_moved: Option<Healed> = snap_near_pole_vertices(raw, stated);
-    extra_moved = farther_move(extra_moved, fix_tangent_circle_cusps(raw));
-    extra_moved = farther_move(
-        extra_moved,
-        zip_crossed_face_tips(ctx, raw, &mut pre_replaced),
-    );
-    extra_moved = farther_move(
-        extra_moved,
-        collapse_degenerate_strip_faces(ctx, raw, &mut pre_replaced, &mut face_origin),
-    );
+    let mut extra_moved: Option<Healed> = if repair_topology {
+        let mut m = snap_near_pole_vertices(raw, stated);
+        m = farther_move(m, fix_tangent_circle_cusps(raw));
+        m = farther_move(m, zip_crossed_face_tips(ctx, raw, &mut pre_replaced));
+        farther_move(
+            m,
+            collapse_degenerate_strip_faces(ctx, raw, &mut pre_replaced, &mut face_origin),
+        )
+    } else {
+        None
+    };
     let widened = |gap: f64| {
         if gap <= tol::LINEAR {
             tol::LINEAR
@@ -3529,6 +3778,9 @@ pub(super) fn tolerate(
             GAP_MARGIN * gap
         }
     };
+    let preserve_cap = stated.unwrap_or(0.0).max(MAX_HEAL);
+    let base_pcurve_cap = if preserve { Some(preserve_cap) } else { stated };
+    let mut force_midway_ids: BTreeSet<u64> = BTreeSet::new();
     'round: for round in 0..MAX_ROUNDS {
         let pass_file = raw.clone();
         let mut ranges = Vec::with_capacity(raw.edges.len());
@@ -3536,13 +3788,20 @@ pub(super) fn tolerate(
         let mut dropped_pcurves = Vec::new();
         let mut edges = Vec::with_capacity(raw.edges.len());
         let mut vertices = vec![tol::LINEAR; raw.points.len()];
+        let v_room = if preserve {
+            Some(same_shell_vertex_room(raw, preserve_cap))
+        } else {
+            None
+        };
         let mut file_ranges = Vec::with_capacity(raw.edges.len());
-        let mut file_shortest = vec![f64::INFINITY; raw.points.len()];
+        let mut file_shortest = v_room
+            .clone()
+            .unwrap_or_else(|| vec![f64::INFINITY; raw.points.len()]);
         for e in 0..raw.edges.len() {
             if ctx.poll().is_err() {
                 return Err(CANCELED.into());
             }
-            let Some(r) = file_range(raw, e) else {
+            let Some(r) = file_range_with(raw, e, preserve) else {
                 return Err(format!(
                     "edge #{} has no stretch between its vertices",
                     raw.edges[e].id
@@ -3554,7 +3813,9 @@ pub(super) fn tolerate(
             file_shortest[edge.end] = file_shortest[edge.end].min(length);
             file_ranges.push((r, length));
         }
-        let mut shortest = vec![f64::INFINITY; raw.points.len()];
+        let mut shortest = v_room
+            .clone()
+            .unwrap_or_else(|| vec![f64::INFINITY; raw.points.len()]);
         for e in 0..raw.edges.len() {
             if ctx.poll().is_err() {
                 return Err(CANCELED.into());
@@ -3563,9 +3824,16 @@ pub(super) fn tolerate(
             let mut faces = raw.edges[e].faces.clone();
             faces.sort_unstable();
             faces.dedup();
-            let limit = length
+            let nbr_limit = length
                 .min(file_shortest[raw.edges[e].start])
                 .min(file_shortest[raw.edges[e].end]);
+            let limit =
+                if preserve && raw.edges[e].id != 0 && !force_midway_ids.contains(&raw.edges[e].id)
+                {
+                    length
+                } else {
+                    nbr_limit
+                };
             let too_wide = |g: f64| {
                 let t = widened(g);
                 t > tol::LINEAR && t > MAX_SHARE * limit
@@ -3574,7 +3842,7 @@ pub(super) fn tolerate(
             let (kept_pg, dropped, pc_gaps) = if already_replaced {
                 (0.0, Vec::new(), Vec::new())
             } else {
-                pcurve_gaps(raw, e, &faces, r, stated, too_wide)
+                pcurve_gaps(raw, e, &faces, r, base_pcurve_cap, preserve, too_wide)
             };
             let mut gap = faces
                 .iter()
@@ -3583,7 +3851,8 @@ pub(super) fn tolerate(
                         curve_gap(&raw.edges[e].curve, r, &raw.faces[f].surface)
                     } else {
                         curve_gap_with(&raw.edges[e].curve, r, &raw.faces[f].surface, |t| {
-                            file_distance(raw, e, f, r, t, &dropped, true).unwrap_or(f64::INFINITY)
+                            file_distance(raw, e, f, r, t, &dropped, true, preserve)
+                                .unwrap_or(f64::INFINITY)
                         })
                     }
                 })
@@ -3629,8 +3898,11 @@ pub(super) fn tolerate(
                     false
                 }
             };
-            if gap <= stated.unwrap_or(tol::LINEAR)
-                && !too_wide(gap)
+            if (if preserve {
+                gap <= preserve_cap
+            } else {
+                gap <= stated.unwrap_or(tol::LINEAR)
+            }) && !too_wide(gap)
                 && too_wide(end_gap)
                 && raw.edges[e].start != raw.edges[e].end
             {
@@ -3664,8 +3936,13 @@ pub(super) fn tolerate(
                     }
                 }
             }
+            let needs_midway = if preserve {
+                gap > preserve_cap || too_wide(gap.max(end_gap))
+            } else {
+                gap > stated.unwrap_or(tol::LINEAR) || too_wide(gap.max(end_gap))
+            };
             if !replaced_now
-                && (gap > stated.unwrap_or(tol::LINEAR) || too_wide(gap.max(end_gap)))
+                && needs_midway
                 && let Some((c, rm)) = midway(ctx, raw, e, r, gap.max(end_gap))
             {
                 try_accept(
@@ -3692,7 +3969,7 @@ pub(super) fn tolerate(
                 }
             }
             if t > tol::LINEAR && t > MAX_SHARE * length {
-                if round + 1 < MAX_ROUNDS {
+                if repair_topology && round + 1 < MAX_ROUNDS {
                     extra_moved =
                         farther_move(extra_moved, movement(&pass_file, raw, &BTreeSet::new()));
                     pre_replaced = replaced;
@@ -3733,7 +4010,8 @@ pub(super) fn tolerate(
                 && try_split_for_vertex(
                     raw,
                     v,
-                    stated,
+                    base_pcurve_cap,
+                    preserve,
                     &mut ranges,
                     &mut edges,
                     &mut replaced,
@@ -3741,7 +4019,37 @@ pub(super) fn tolerate(
                     &shortest,
                 )
             {
-                (vertices, shortest) = recompute_vertices(raw, &ranges, &edges);
+                let refreshed = if preserve {
+                    Some(same_shell_vertex_room(raw, preserve_cap))
+                } else {
+                    None
+                };
+                (vertices, shortest) =
+                    recompute_vertices(raw, &ranges, &edges, refreshed.as_deref());
+            }
+        }
+        if preserve && round + 1 < MAX_ROUNDS {
+            let mut added_force = false;
+            for (v, &t) in vertices.iter().enumerate() {
+                if t > tol::LINEAR && t > MAX_SHARE * shortest[v] {
+                    let v_budget = MAX_SHARE * shortest[v];
+                    for (ie, ed) in raw.edges.iter().enumerate() {
+                        if (ed.start == v || ed.end == v) && ed.id != 0 {
+                            let r_ie = ranges[ie];
+                            let at = if ed.start == v { r_ie.0 } else { r_ie.1 };
+                            let end_d = widened(ed.curve.eval(at).dist(raw.points[v]));
+                            if (edges[ie] > v_budget || end_d > v_budget)
+                                && force_midway_ids.insert(ed.id)
+                            {
+                                added_force = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if added_force {
+                *raw = pass_file;
+                continue 'round;
             }
         }
         for (v, &t) in vertices.iter().enumerate() {
@@ -3749,7 +4057,7 @@ pub(super) fn tolerate(
                 return Err(CANCELED.into());
             }
             if t > tol::LINEAR && t > MAX_SHARE * shortest[v] {
-                if round + 1 < MAX_ROUNDS {
+                if repair_topology && round + 1 < MAX_ROUNDS {
                     let mut next_replaced = replaced.clone();
                     if let Some(m) =
                         try_snap_vertex(raw, v, shortest[v], collapse_limit, &mut next_replaced)
@@ -3768,19 +4076,22 @@ pub(super) fn tolerate(
                 ));
             }
         }
-        // If tolerant curve replacement collapsed any 2-edge strip onto a zero-area UV needle,
-        // collapse that strip now and re-verify the remaining topology.
-        let mut next_pre = pre_replaced.clone();
-        for &e in &replaced {
-            if !next_pre.contains(&e) {
-                next_pre.push(e);
+        if repair_topology {
+            // If tolerant curve replacement collapsed any 2-edge strip onto a zero-area UV needle,
+            // collapse that strip now and re-verify the remaining topology.
+            let mut next_pre = pre_replaced.clone();
+            for &e in &replaced {
+                if !next_pre.contains(&e) {
+                    next_pre.push(e);
+                }
             }
-        }
-        if let Some(m) = collapse_degenerate_strip_faces(ctx, raw, &mut next_pre, &mut face_origin)
-        {
-            pre_replaced = next_pre;
-            extra_moved = farther_move(extra_moved, farther_move(pass_moved, Some(m)));
-            continue 'round;
+            if let Some(m) =
+                collapse_degenerate_strip_faces(ctx, raw, &mut next_pre, &mut face_origin)
+            {
+                pre_replaced = next_pre;
+                extra_moved = farther_move(extra_moved, farther_move(pass_moved, Some(m)));
+                continue 'round;
+            }
         }
         return Ok(Tolerated {
             ranges,
@@ -3793,6 +4104,250 @@ pub(super) fn tolerate(
         });
     }
     Err(String::from("tolerant healing did not converge"))
+}
+
+/// Measures every original edge in `before` whose 3-D curve was replaced, whose endpoint vertices
+/// moved, or that was collapsed/removed in `after` by more than [`tol::LINEAR`].
+pub(super) fn measure_refitted_edges(
+    before: &Raw,
+    after: &Raw,
+    after_ranges: &[(f64, f64)],
+    default_reason: &str,
+) -> Vec<RawRefittedEdge> {
+    let dist_to_curve = |c: &Curve, r: (f64, f64), p: Point3| -> f64 {
+        let t = if r.1 > r.0 && r.0.is_finite() && r.1.is_finite() {
+            c.project(p, r.0, r.1)
+        } else {
+            param_of(c, p)
+        };
+        c.eval(t).dist(p)
+    };
+    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut group_idx: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    for (ei, orig) in before.edges.iter().enumerate() {
+        if orig.id == 0 || orig.sources.is_empty() {
+            continue;
+        }
+        if let Some(&gi) = group_idx.get(&orig.id) {
+            groups[gi].1.push(ei);
+        } else {
+            group_idx.insert(orig.id, groups.len());
+            groups.push((orig.id, vec![ei]));
+        }
+    }
+    let mut out = Vec::new();
+    for (step_id, before_pieces) in groups {
+        let before_ranges: Vec<(f64, f64)> = before_pieces
+            .iter()
+            .map(|&bi| {
+                file_range_with(before, bi, true).unwrap_or_else(|| before.edges[bi].curve.domain())
+            })
+            .collect();
+        let (ps, second, closed, outer_targets) = if let [only_bi] = before_pieces.as_slice() {
+            let orig = &before.edges[*only_bi];
+            let orig_r = before_ranges[0];
+            let p0 = before.points[orig.start];
+            let p1 = before.points[orig.end];
+            let is_closed = orig.start == orig.end;
+            let sec = if is_closed && orig_r.0.is_finite() && orig_r.1.is_finite() {
+                orig.curve.eval(0.5 * (orig_r.0 + orig_r.1))
+            } else {
+                p1
+            };
+            let targets = if is_closed { Vec::new() } else { vec![p0, p1] };
+            (p0, sec, is_closed, targets)
+        } else {
+            // Edge was pre-split during STEP topological read (e.g. across a seam); find open chain
+            // outer endpoints (odd-degree vertices across `before_pieces`).
+            let mut v_counts: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            for &bi in &before_pieces {
+                *v_counts.entry(before.edges[bi].start).or_insert(0) += 1;
+                *v_counts.entry(before.edges[bi].end).or_insert(0) += 1;
+            }
+            let odd: Vec<Point3> = v_counts
+                .into_iter()
+                .filter(|&(_, cnt)| cnt % 2 == 1)
+                .map(|(vi, _)| before.points[vi])
+                .collect();
+            if odd.len() >= 2 {
+                (odd[0], odd[1], false, odd)
+            } else {
+                let first_e = &before.edges[before_pieces[0]];
+                let second_e = &before.edges[before_pieces[1]];
+                let p0 = before.points[first_e.start];
+                let p1 = if before.points[first_e.end].dist(p0) > tol::LINEAR {
+                    before.points[first_e.end]
+                } else {
+                    before.points[second_e.end]
+                };
+                (p0, p1, true, Vec::new())
+            }
+        };
+        let pieces: Vec<usize> = (0..after.edges.len())
+            .filter(|&ai| {
+                after.edges[ai].id == step_id
+                    || after.edges[ai].sources.iter().any(|s| s.step_id == step_id)
+            })
+            .collect();
+        if pieces.is_empty() {
+            let mut moved = if closed { 0.0 } else { ps.dist(second) };
+            for (&bi, &br) in before_pieces.iter().zip(&before_ranges) {
+                let bc = &before.edges[bi];
+                moved = moved.max(before.points[bc.start].dist(before.points[bc.end]));
+                if br.0.is_finite() && br.1.is_finite() && br.1 > br.0 {
+                    let mid = bc.curve.eval(0.5 * (br.0 + br.1));
+                    let nearest = after
+                        .points
+                        .iter()
+                        .map(|q| q.dist(mid))
+                        .fold(f64::INFINITY, f64::min);
+                    if nearest.is_finite() {
+                        moved = moved.max(nearest);
+                    }
+                }
+            }
+            if moved > tol::LINEAR {
+                out.push(RawRefittedEdge {
+                    edge_step_id: step_id,
+                    endpoints: [ps, second],
+                    closed,
+                    moved,
+                    reason: "collapsed degenerate or sub-tolerance edge".into(),
+                });
+            }
+            continue;
+        }
+        let exact_piecewise_match =
+            pieces.len() == before_pieces.len()
+                && before_pieces.iter().zip(&before_ranges).zip(&pieces).all(
+                    |((&bi, &br), &ai)| {
+                        let be = &before.edges[bi];
+                        let ae = &after.edges[ai];
+                        let ar = after_ranges[ai];
+                        let same_trim = !br.0.is_finite()
+                            || !br.1.is_finite()
+                            || !ar.0.is_finite()
+                            || !ar.1.is_finite()
+                            || (be.curve.eval(br.0).dist(ae.curve.eval(ar.0)) <= tol::LINEAR
+                                && be.curve.eval(br.1).dist(ae.curve.eval(ar.1)) <= tol::LINEAR);
+                        ae.curve == be.curve
+                            && same_trim
+                            && after.points[ae.start] == before.points[be.start]
+                            && after.points[ae.end] == before.points[be.end]
+                    },
+                );
+        if exact_piecewise_match {
+            continue;
+        }
+        let all_from_orig_curves = pieces.iter().all(|&ai| {
+            before_pieces
+                .iter()
+                .any(|&bi| after.edges[ai].curve == before.edges[bi].curve)
+        });
+        let mut before_ends = Vec::with_capacity(2 * before_pieces.len());
+        for &bi in &before_pieces {
+            before_ends.push(before.points[before.edges[bi].start]);
+            before_ends.push(before.points[before.edges[bi].end]);
+        }
+        let mut after_ends = Vec::with_capacity(2 * pieces.len());
+        let mut after_curve_ends = Vec::with_capacity(2 * pieces.len());
+        for &ai in &pieces {
+            after_ends.push(after.points[after.edges[ai].start]);
+            after_ends.push(after.points[after.edges[ai].end]);
+            let ar = after_ranges[ai];
+            if ar.0.is_finite() && ar.1.is_finite() {
+                after_curve_ends.push(after.edges[ai].curve.eval(ar.0));
+                after_curve_ends.push(after.edges[ai].curve.eval(ar.1));
+            }
+        }
+        let before_trim_covered = before_pieces.iter().zip(&before_ranges).all(|(&bi, &br)| {
+            !br.0.is_finite()
+                || !br.1.is_finite()
+                || [
+                    before.edges[bi].curve.eval(br.0),
+                    before.edges[bi].curve.eval(br.1),
+                ]
+                .into_iter()
+                .all(|p| after_curve_ends.iter().any(|q| q.dist(p) <= tol::LINEAR))
+        });
+        let dist_to_before = |p: Point3| -> f64 {
+            before_pieces
+                .iter()
+                .zip(&before_ranges)
+                .map(|(&bi, &br)| dist_to_curve(&before.edges[bi].curve, br, p))
+                .fold(f64::INFINITY, f64::min)
+        };
+        if all_from_orig_curves
+            && before_trim_covered
+            && before_ends.iter().all(|bp| after_ends.contains(bp))
+            && after_ends
+                .iter()
+                .all(|&q| before_ends.contains(&q) || dist_to_before(q) <= tol::LINEAR)
+        {
+            continue;
+        }
+        let dense_samples = |c: &Curve, r: (f64, f64)| -> Vec<f64> {
+            let mut ts = sample_params(c, r, 8);
+            ts.extend((0..=32).map(|k| r.0 + (r.1 - r.0) * (k as f64 / 32.0)));
+            ts.sort_by(f64::total_cmp);
+            ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (r.1 - r.0).abs().max(1.0));
+            ts
+        };
+        let mut moved = 0.0_f64;
+        for (&bi, &br) in before_pieces.iter().zip(&before_ranges) {
+            if br.0.is_finite() && br.1.is_finite() && br.1 > br.0 {
+                for t in dense_samples(&before.edges[bi].curve, br) {
+                    let p = before.edges[bi].curve.eval(t);
+                    let d = pieces
+                        .iter()
+                        .map(|&ai| dist_to_curve(&after.edges[ai].curve, after_ranges[ai], p))
+                        .fold(f64::INFINITY, f64::min);
+                    if d.is_finite() {
+                        moved = moved.max(d);
+                    }
+                }
+            }
+        }
+        for target in &outer_targets {
+            let d = after_ends
+                .iter()
+                .map(|q| q.dist(*target))
+                .fold(f64::INFINITY, f64::min);
+            if d.is_finite() {
+                moved = moved.max(d);
+            }
+        }
+        for &q in &after_ends {
+            let d = dist_to_before(q);
+            if d.is_finite() {
+                moved = moved.max(d);
+            }
+        }
+        for &ai in &pieces {
+            let ae = &after.edges[ai];
+            let ar = after_ranges[ai];
+            if ar.0.is_finite() && ar.1.is_finite() && ar.1 > ar.0 {
+                for t in dense_samples(&ae.curve, ar) {
+                    let q = ae.curve.eval(t);
+                    let d = dist_to_before(q);
+                    if d.is_finite() {
+                        moved = moved.max(d);
+                    }
+                }
+            }
+        }
+        if moved > tol::LINEAR {
+            out.push(RawRefittedEdge {
+                edge_step_id: step_id,
+                endpoints: [ps, second],
+                closed,
+                moved,
+                reason: default_reason.into(),
+            });
+        }
+    }
+    out
 }
 
 /// Where `raw` first disagrees with itself by more than [`tol::LINEAR`]: an edge that does not end
